@@ -58,7 +58,7 @@ MCP の配布とランタイム:
 - MCP Streamable HTTP server は Tauri の Rust メインプロセス内で動作します。release package は `musical-node` external binary を含めず起動もしません。build 時は TypeScript catalog から Rust に埋め込む tool manifest だけを生成します。
 - runtime sidecar path の解決は行いません。MCP URL、設定、51 tools は変更しません。
 - 通常の release build も起動できるよう、Tauri の基底設定には非 null の updater plugin 設定を常に含めます。Windows の release workflow は署名付き updater の endpoint と公開鍵を上書きします。
-- CI では MCP protocol/catalog tests を実行し、実 bundle に frontend と NOTICE files があり legacy Node sidecar 資産がないことを検査します。さらに release app smoke test でビルド済み実行ファイルを起動し、MCP 初期化、tool 一覧、Rust tool 呼び出しまで確認します。
+- CI では `musical-node` を準備・起動せずに MCP catalog と Rust protocol のテストを実行し、実 bundle に frontend と NOTICE files があり legacy Node sidecar 資産がないことを検査します。さらに release app smoke test でビルド済み実行ファイルを起動し、MCP 初期化、tool 一覧、Rust tool 呼び出しまで確認します。開発専用の JavaScript MCP server は `npm run test:mcp:dev-server` で別途テストします。
 
 開発用ブラウザルートはデフォルトでは自動で開きません。起動時に同時に開きたい場合:
 
