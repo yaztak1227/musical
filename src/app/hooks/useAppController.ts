@@ -337,7 +337,7 @@ export function useAppController() {
 
   useEffect(() => {
     if (!hasRealBackend) return;
-    void refreshLibrary();
+    void refreshLibrary({ resetPlayback: true });
   }, []);
 
   useEffect(() => {
@@ -525,7 +525,7 @@ export function useAppController() {
     return () => {
       releaseTrackAudioSource(audio);
     };
-  }, [currentTrack]);
+  }, [currentTrack?.id, currentTrack?.filePath]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -669,19 +669,21 @@ export function useAppController() {
     };
   }, []);
 
-  async function refreshLibrary() {
+  async function refreshLibrary({ resetPlayback = false }: { resetPlayback?: boolean } = {}) {
     try {
-      setLibraryInfo({ key: "status.libraryLoadOpening" });
+      if (resetPlayback) setLibraryInfo({ key: "status.libraryLoadOpening" });
       const snapshot = await loadLibrarySnapshot();
-      setLibraryInfo({
-        key: "status.libraryLoadApplying",
-        values: {
-          albums: snapshot.albums.length,
-          tracks: snapshot.albums.reduce((total, album) => total + album.tracks.length, 0),
-        },
-      });
-      await waitForNextPaint();
-      applyLibrarySnapshot(snapshot, { resetPlayback: true });
+      if (resetPlayback) {
+        setLibraryInfo({
+          key: "status.libraryLoadApplying",
+          values: {
+            albums: snapshot.albums.length,
+            tracks: snapshot.albums.reduce((total, album) => total + album.tracks.length, 0),
+          },
+        });
+        await waitForNextPaint();
+      }
+      applyLibrarySnapshot(snapshot, { resetPlayback });
     } catch (error) {
       setLibraryInfo(toI18nError(error));
     }
@@ -711,9 +713,9 @@ export function useAppController() {
   function applyLibrarySnapshot(snapshot: LibrarySnapshot, options: { resetPlayback: boolean }) {
     setAlbums(snapshot.albums);
     applyPlaylistSnapshot(snapshot);
-    clearRemoteAudioAnalysisPacketCache();
-    setTrackLyricsById({});
     if (options.resetPlayback) {
+      clearRemoteAudioAnalysisPacketCache();
+      setTrackLyricsById({});
       const restoredSelectedAlbumId = getInitialAlbumId(snapshot.albums, storedPlaybackPreferences.selectedAlbumId);
       const restoredPlaybackAlbumId =
         getInitialAlbumId(snapshot.albums, storedPlaybackPreferences.playbackAlbumId) ?? restoredSelectedAlbumId;
@@ -728,6 +730,11 @@ export function useAppController() {
           ? getAlbumQueueTracks(restoredAlbum, isShuffle, restoredTrack).map((track) => track.id)
           : [],
       );
+    } else {
+      setCurrentTrack((track) => {
+        if (!track) return null;
+        return findTrackByIdInLibrary(snapshot.albums, track.id) ?? track;
+      });
     }
     setLibraryLoadedInfo(snapshot);
   }

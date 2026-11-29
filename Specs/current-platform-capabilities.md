@@ -233,11 +233,14 @@ Music-analysis timing:
 - Backend analyser range is `-88 dB` to `-18 dB` with smoothing constant `0.58`.
 - Frontend remote-analysis requests load one complete track packet.
 - Frontend retains at most 5 completed analysis packets in memory.
-- When `currentTrack` changes:
+- When the current track ID or audio file path changes:
   - Playback error is cleared.
   - Player position is reset.
   - The HTML audio source is replaced in Tauri runtime.
   - The current analysis packet is cleared immediately.
+- Library metadata and playlist refreshes preserve the playing track, playback
+  position, source context, and queue. A metadata-only replacement of the
+  current track object does not reload the HTML audio source.
 - When `isPlaying` changes to true with a current track in Tauri or
   browser-backend runtime:
   - `loadTrackAnalysis(currentTrack)` runs.

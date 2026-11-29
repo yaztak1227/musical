@@ -191,11 +191,12 @@
 - バックエンド analyser 範囲は `-88 dB` から `-18 dB`、smoothing constant は `0.58`。
 - フロントエンドの remote-analysis request は曲全体の packet を1回で取得する。
 - フロントエンドは完了済み解析パケットを最大 5 件までメモリ保持する。
-- `currentTrack` が変わったとき:
+- 現在曲の ID または音声ファイルパスが変わったとき:
   - 再生エラーをクリアする。
   - Player position をリセットする。
   - Tauri ランタイムでは HTML audio source を差し替える。
   - 現在の解析パケットを即座にクリアする。
+- ライブラリのメタデータやプレイリストの再読込では、再生曲、再生位置、再生元、キューを維持する。現在曲のオブジェクトが表示情報だけ更新された場合、HTML audio source は再読込しない。
 - Tauri またはブラウザバックエンドランタイムで、現在曲がある状態で `isPlaying` が true になったとき:
   - `loadTrackAnalysis(currentTrack)` が走る。
   - その曲の完了済みパケットがメモリキャッシュにある場合は、それを再利用し現在の再生時刻に rebase する。
