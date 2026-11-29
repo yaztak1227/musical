@@ -59,6 +59,7 @@ MCP の配布とランタイム:
 - runtime sidecar path の解決は行いません。MCP URL、設定、51 tools は変更しません。
 - 通常の release build も起動できるよう、Tauri の基底設定には非 null の updater plugin 設定を常に含めます。Windows の release workflow は署名付き updater の endpoint と公開鍵を上書きします。
 - CI では `musical-node` を準備・起動せずに MCP catalog と Rust protocol のテストを実行し、実 bundle に frontend と NOTICE files があり legacy Node sidecar 資産がないことを検査します。さらに release app smoke test でビルド済み実行ファイルを起動し、MCP 初期化、tool 一覧、Rust tool 呼び出しまで確認します。開発専用の JavaScript MCP server は `npm run test:mcp:dev-server` で別途テストします。
+- release の検証は bundle 作成後の各プラットフォーム向け package を対象にします。Tauri は NOTICE resources を単体の staging 実行ファイルの横には配置しないため、staging directory は release artifact の検証対象にしません。
 
 開発用ブラウザルートはデフォルトでは自動で開きません。起動時に同時に開きたい場合:
 

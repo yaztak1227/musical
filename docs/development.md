@@ -59,6 +59,7 @@ MCP packaging and runtime:
 - No runtime sidecar path is resolved. The MCP URL, settings, and 51-tool catalog are unchanged.
 - The base Tauri config always contains a non-null updater plugin config so an ordinary release build can start. The Windows release workflow overlays the signed updater endpoint and public key.
 - CI checks the MCP catalog and Rust protocol tests without staging or starting `musical-node`, and verifies that real bundles contain the frontend and NOTICE files but no legacy Node sidecar assets. The release app smoke test starts the built executable and verifies MCP initialization, tool discovery, and a Rust tool call. Run `npm run test:mcp:dev-server` separately to test the development-only JavaScript MCP server.
+- Release verification checks the platform packages after bundling. Tauri does not place bundled NOTICE resources beside the standalone staging executable, so the staging directory is not a release artifact check.
 
 The dev browser route does not open automatically by default. To open it at startup:
 
