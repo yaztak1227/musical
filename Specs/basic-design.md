@@ -74,7 +74,7 @@ flowchart LR
 
 - `library`: library selection と Tauri repository。
 - `playback`: queue resolution、preferences、HTML audio、Media Session。
-- Tauri の再生ソース準備は非同期 command で行う。ALAC のみ PCM WAV に変換し、曲切り替え後に完了した古い結果は音声要素へ適用しない。
+- Tauri の MP4 系再生ソース準備は非同期 command で行う。ALAC のみ PCM WAV に変換し、通常形式は即時に音声要素へ渡す。曲切り替え後に完了した古い結果や中断された古い `play()` の失敗は現在曲へ適用しない。
 - `remote-player`: remote command、remote playback clock、analysis sync。
 - `tag-editing`: album/track tag、artwork、user state 更新。
 - `tv-display`: TV display message と `/tv` UI。

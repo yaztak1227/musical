@@ -123,6 +123,7 @@ import {
 } from "../../features/library/infrastructure/tauriLibraryRepository";
 import {
   loadTrackAudioSource,
+  isPlaybackAbortError,
   pauseHtmlAudio,
   playHtmlAudio,
   releaseTrackAudioSource,
@@ -175,6 +176,7 @@ import {
 
 export function useAppController() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const playbackSourceGenerationRef = useRef(0);
   const playerBarRef = useRef<PlayerBarHandle | null>(null);
   const albumsPanelRef = useRef<HTMLElement | null>(null);
   const albumPanelRef = useRef<HTMLElement | null>(null);
@@ -511,6 +513,7 @@ export function useAppController() {
   }, [albums, currentTrack, isShuffle, playbackAlbumId, selectedAlbumId]);
 
   useEffect(() => {
+    const sourceGeneration = ++playbackSourceGenerationRef.current;
     setPlaybackError(null);
     playerBarRef.current?.resetPosition();
     setAudioSourceKey(null);
@@ -519,7 +522,7 @@ export function useAppController() {
     if (!audio) return;
 
     let cancelled = false;
-    void loadTrackAudioSource(audio, currentTrack, isTauriRuntime, () => !cancelled)
+    void loadTrackAudioSource(audio, currentTrack, isTauriRuntime, () => !cancelled && sourceGeneration === playbackSourceGenerationRef.current)
       .then((nextAudioSourceKey) => {
         if (cancelled) return;
         if (nextAudioSourceKey) setAudioSourceKey(nextAudioSourceKey);
@@ -540,6 +543,7 @@ export function useAppController() {
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !isTauriRuntime) return;
+    const sourceGeneration = playbackSourceGenerationRef.current;
 
     if (!audioSourceKey) {
       pauseHtmlAudio(audio);
@@ -548,6 +552,7 @@ export function useAppController() {
 
     if (isPlaying) {
       void playHtmlAudio(audio).catch((error: unknown) => {
+        if (sourceGeneration !== playbackSourceGenerationRef.current || isPlaybackAbortError(error)) return;
         setIsPlaying(false);
         setPlaybackError(`${String(error)} / ${audio.currentSrc || audio.src}`);
       });
@@ -559,10 +564,12 @@ export function useAppController() {
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !isTauriRuntime || !audioSourceKey || !isPlaying) return;
+    const sourceGeneration = playbackSourceGenerationRef.current;
 
     const timer = window.setInterval(() => {
       if (!audio.paused || audio.ended) return;
       void playHtmlAudio(audio).catch((error: unknown) => {
+        if (sourceGeneration !== playbackSourceGenerationRef.current || isPlaybackAbortError(error)) return;
         setIsPlaying(false);
         setPlaybackError(`${String(error)} / ${audio.currentSrc || audio.src}`);
       });

@@ -26,6 +26,7 @@
 - Tauri では曲切り替え後、音声のコーデックを判定してから `audio.src` を設定する。ALAC は Symphonia でデコードした PCM WAV を使い、それ以外は元ファイルを使う。
 - 準備中に別の曲へ切り替わった場合、古い曲の準備結果を `audio.src` へ適用しない。
 - 準備が失敗した場合は再生状態を停止へ戻し、エラーを表示する。
+- 通常形式は元の asset URL を即時設定する。MP4 系コンテナの ALAC 判定だけを非同期で行う。曲切り替えや一時停止で古い `play()` が `AbortError` になっても、新しい曲の再生失敗として扱わない。
 
 ## Queue Construction on Startup and Playback Entry
 

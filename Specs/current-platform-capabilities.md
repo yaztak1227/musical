@@ -102,9 +102,11 @@ Playback:
   transport controls.
 - Use the browser Media Session API for playback metadata and play/pause/stop
   actions when available.
-- Load real audio only in Tauri runtime. Probe each source before playback;
+- Load real audio only in Tauri runtime. Probe MP4-family sources before playback;
   decode ALAC with Symphonia into a cached, lossless PCM WAV and expose that
-  file through Tauri's asset protocol. Other codecs retain the original source.
+  file through Tauri's asset protocol. Other file types use the original source
+  immediately. Expected play interruptions during track changes do not stop
+  the next track.
   Prepared WAV files are reused while the source size and modification time
   match, with a best-effort 1 GiB cache limit.
 
