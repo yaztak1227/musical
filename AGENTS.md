@@ -18,6 +18,7 @@
 - Stop only the dev process started by the current task after verification. Never stop a reused process owned by another task or the user.
 - When changing features, behavior, UI/UX, APIs, data structures, or runtime responsibilities, update the matching specs/docs in the same change set. Use `Specs/feature-list.md` for feature inventory changes, `Specs/basic-design.md` for basic design changes, and the relevant detailed `Specs/*.md` or `docs/*.md` file for behavior-specific changes.
 - When preparing a push, read `.codex/push.md` and apply its push-only checklist. For tag pushes, validate every locale file under `src/locales/`, not only English and Japanese.
+- When creating a release tag or updating the version, follow `.codex/skills/release-tag/SKILL.md` to prepare and publish release notes.
 - Name release tags using `v{major version}.{minor version}.{bugfix version}` (for example, `v1.2.3`).
 - Before choosing or changing a release version, fetch Git tags and inspect the tags and release history reachable from the current branch. Base major, minor, or bugfix increments on the latest applicable Git release tag rather than only on version strings in working-tree files.
 - Treat an instruction to update the version as authorization to validate and commit the release changes, push the current branch, create the matching `v{major}.{minor}.{bugfix}` tag, and push that tag unless the user explicitly limits the scope.
