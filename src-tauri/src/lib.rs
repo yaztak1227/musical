@@ -6,6 +6,7 @@ mod library;
 mod local_server;
 mod lyrics_sentiment;
 mod mcp_server;
+mod playback_audio;
 mod search_index;
 
 use library::{
@@ -29,6 +30,21 @@ fn desktop_window_title(version: impl std::fmt::Display) -> String {
 #[tauri::command]
 fn app_status() -> &'static str {
     "Musical desktop bridge is ready"
+}
+
+#[tauri::command]
+async fn prepare_playback_source(
+    app: tauri::AppHandle,
+    file_path: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        playback_audio::prepare_playback_source(&app, &file_path).map_err(|error| {
+            error!("failed to prepare playback source {file_path}: {error}");
+            error
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -294,6 +310,7 @@ pub fn run() {
             library_snapshot,
             load_playlist,
             preview_artwork_candidate,
+            prepare_playback_source,
             remove_playlist_track,
             rename_playlist,
             reorder_playlist_track,

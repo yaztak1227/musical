@@ -21,6 +21,12 @@
   - キュー表示: `queueTracks`
   - キューPopover状態: hover表示、tap/click固定表示
 
+## Source Preparation
+
+- Tauri では曲切り替え後、音声のコーデックを判定してから `audio.src` を設定する。ALAC は Symphonia でデコードした PCM WAV を使い、それ以外は元ファイルを使う。
+- 準備中に別の曲へ切り替わった場合、古い曲の準備結果を `audio.src` へ適用しない。
+- 準備が失敗した場合は再生状態を停止へ戻し、エラーを表示する。
+
 ## Queue Construction on Startup and Playback Entry
 
 - 起動時またはライブラリスナップショットの再生復元では、復元時に選ばれる現在曲（復元アルバムの先頭曲）をキュー先頭に保持する。`isShuffle === true` の場合は残りの曲だけをシャッフルし、`isShuffle === false` の場合はアルバムの保存順を使う。

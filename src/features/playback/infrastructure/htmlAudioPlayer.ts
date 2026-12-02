@@ -1,13 +1,20 @@
-import { getBackendMediaSrc } from "@/lib/backend";
+import { backendInvoke, getBackendMediaSrc } from "@/lib/backend";
 import { releaseAudioSource } from "@/lib/renderDiagnostics";
 import type { Track } from "@/types/audio";
 
-export function loadTrackAudioSource(audio: HTMLAudioElement, track: Track | null, isTauriRuntime: boolean) {
+export async function loadTrackAudioSource(
+  audio: HTMLAudioElement,
+  track: Track | null,
+  isTauriRuntime: boolean,
+  isCurrent: () => boolean,
+) {
   releaseAudioSource(audio);
 
   if (!isTauriRuntime || !track?.filePath) return null;
 
-  const mediaSrc = getBackendMediaSrc(track.filePath);
+  const preparedPath = await backendInvoke<string>("prepare_playback_source", { filePath: track.filePath });
+  if (!isCurrent()) return null;
+  const mediaSrc = getBackendMediaSrc(preparedPath);
   audio.src = mediaSrc;
   audio.load();
   return track.filePath;

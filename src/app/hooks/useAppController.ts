@@ -518,11 +518,21 @@ export function useAppController() {
     const audio = audioRef.current;
     if (!audio) return;
 
-    const nextAudioSourceKey = loadTrackAudioSource(audio, currentTrack, isTauriRuntime);
+    let cancelled = false;
+    void loadTrackAudioSource(audio, currentTrack, isTauriRuntime, () => !cancelled)
+      .then((nextAudioSourceKey) => {
+        if (cancelled) return;
+        if (nextAudioSourceKey) setAudioSourceKey(nextAudioSourceKey);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setIsPlaying(false);
+        setPlaybackError(String(error));
+      });
     clearAudioAnalysisPacket();
-    if (nextAudioSourceKey) setAudioSourceKey(nextAudioSourceKey);
 
     return () => {
+      cancelled = true;
       releaseTrackAudioSource(audio);
     };
   }, [currentTrack?.id, currentTrack?.filePath]);

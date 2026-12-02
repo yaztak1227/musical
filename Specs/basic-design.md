@@ -44,6 +44,7 @@ flowchart LR
 | AI test Tauri app | `src-tauri/tauri.ai-test.conf.json`, `scripts/ai-init-test.mjs` | Mockデータによる分離起動確認。非表示・非フォーカスでバックグラウンド実行し、frontendは`1430`を使い、local server、MCP endpoint、dev browserは起動しない |
 | Library backend | `src-tauri/src/library.rs`, `src-tauri/src/library/**` | scan, snapshot, playlist, tag, artwork, storage |
 | Audio analysis backend | `src-tauri/src/audio_analysis.rs` | FFT bucket 生成と cache |
+| Playback audio preparation | `src-tauri/src/playback_audio.rs` | ALAC 判定、Symphonia による PCM WAV 変換、再生 cache |
 | Local server | `src-tauri/src/local_server.rs` | `/api/*`, `/tv`, WebSocket, media streaming, in-process MCP dispatch |
 | MCP server | `src-tauri/src/mcp_server.rs`, `src-tauri/mcp-tools.json` | Rust メインプロセス内の Streamable HTTP server、AI SDK V7 compatible tool catalog、session 管理 |
 | Agent Plugin package | `plugin.json`, `mcp.json` | Agent Plugins Specification 1.0.0 に準拠し、loopback の Musical MCP endpoint を指す portable Streamable HTTP 構成 |
@@ -73,6 +74,7 @@ flowchart LR
 
 - `library`: library selection と Tauri repository。
 - `playback`: queue resolution、preferences、HTML audio、Media Session。
+- Tauri の再生ソース準備は非同期 command で行う。ALAC のみ PCM WAV に変換し、曲切り替え後に完了した古い結果は音声要素へ適用しない。
 - `remote-player`: remote command、remote playback clock、analysis sync。
 - `tag-editing`: album/track tag、artwork、user state 更新。
 - `tv-display`: TV display message と `/tv` UI。
