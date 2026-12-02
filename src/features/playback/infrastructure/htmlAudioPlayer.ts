@@ -25,10 +25,6 @@ export async function loadTrackAudioSource(
   return track.filePath;
 }
 
-export function isPlaybackAbortError(error: unknown) {
-  return error !== null && typeof error === "object" && "name" in error && error.name === "AbortError";
-}
-
 export function releaseTrackAudioSource(audio: HTMLAudioElement) {
   releaseAudioSource(audio);
 }

@@ -123,7 +123,6 @@ import {
 } from "../../features/library/infrastructure/tauriLibraryRepository";
 import {
   loadTrackAudioSource,
-  isPlaybackAbortError,
   pauseHtmlAudio,
   playHtmlAudio,
   releaseTrackAudioSource,
@@ -177,6 +176,7 @@ import {
 export function useAppController() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const playbackSourceGenerationRef = useRef(0);
+  const playbackRequestGenerationRef = useRef(0);
   const playerBarRef = useRef<PlayerBarHandle | null>(null);
   const albumsPanelRef = useRef<HTMLElement | null>(null);
   const albumPanelRef = useRef<HTMLElement | null>(null);
@@ -514,6 +514,7 @@ export function useAppController() {
 
   useEffect(() => {
     const sourceGeneration = ++playbackSourceGenerationRef.current;
+    ++playbackRequestGenerationRef.current;
     setPlaybackError(null);
     playerBarRef.current?.resetPosition();
     setAudioSourceKey(null);
@@ -536,6 +537,7 @@ export function useAppController() {
 
     return () => {
       cancelled = true;
+      ++playbackRequestGenerationRef.current;
       releaseTrackAudioSource(audio);
     };
   }, [currentTrack?.id, currentTrack?.filePath]);
@@ -543,33 +545,34 @@ export function useAppController() {
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !isTauriRuntime) return;
-    const sourceGeneration = playbackSourceGenerationRef.current;
+    const requestGeneration = ++playbackRequestGenerationRef.current;
 
     if (!audioSourceKey) {
       pauseHtmlAudio(audio);
-      return;
+      return () => { ++playbackRequestGenerationRef.current; };
     }
 
     if (isPlaying) {
       void playHtmlAudio(audio).catch((error: unknown) => {
-        if (sourceGeneration !== playbackSourceGenerationRef.current || isPlaybackAbortError(error)) return;
+        if (requestGeneration !== playbackRequestGenerationRef.current) return;
         setIsPlaying(false);
         setPlaybackError(`${String(error)} / ${audio.currentSrc || audio.src}`);
       });
     } else {
       pauseHtmlAudio(audio);
     }
+    return () => { ++playbackRequestGenerationRef.current; };
   }, [audioSourceKey, isPlaying]);
 
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !isTauriRuntime || !audioSourceKey || !isPlaying) return;
-    const sourceGeneration = playbackSourceGenerationRef.current;
+    const requestGeneration = playbackRequestGenerationRef.current;
 
     const timer = window.setInterval(() => {
       if (!audio.paused || audio.ended) return;
       void playHtmlAudio(audio).catch((error: unknown) => {
-        if (sourceGeneration !== playbackSourceGenerationRef.current || isPlaybackAbortError(error)) return;
+        if (requestGeneration !== playbackRequestGenerationRef.current) return;
         setIsPlaying(false);
         setPlaybackError(`${String(error)} / ${audio.currentSrc || audio.src}`);
       });
