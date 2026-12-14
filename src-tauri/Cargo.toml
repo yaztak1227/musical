@@ -1,6 +1,6 @@
 [package]
 name = "musical"
-version = "0.6.14"
+version = "0.6.15"
 description = "Lightweight cross-platform music player and album manager"
 authors = ["circularmoonray"]
 edition = "2021"
@@ -62,6 +62,11 @@ debug = 1
 
 [profile.dev.package."*"]
 debug = false
+
+# Cold semantic reads verify the pinned 470 MB model before loading it.
+# Optimize SHA-256 in dev so that verification completes within MCP client timeouts.
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.test]
 debug = 1

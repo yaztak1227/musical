@@ -133,12 +133,12 @@
 - LAN access が有効になるまで非ローカル HTTP client を拒否する。
 - LAN/public control URL の QR code を表示する。
 - dev mode では public dev tunnel を任意で公開する。
-- ローカル MCP endpoint を切り替える。無効時の `/mcp` は 404 を返す。
+- ローカル MCP endpoint を切り替える。無効時の `/mcp` は 404 を返す。接続先URLはサイドバー内の読み取り専用入力欄に表示し、長い場合はホバーで横スクロールする。横のボタンから現在のURLを含むMCP接続プロンプトをコピーでき、ホバー時には全文を確認できる。
 - LAN/public の公開モードと MCP enabled 状態は、Tauri では Config、Web では local storage に保存する。LAN/public を有効化した時点のグローバルIPv4も保存し、次回起動時は現在のグローバルIPv4と一致する場合だけ実際の公開状態へ復元する。IP未保存、取得失敗、不一致では安全側のOFFにし、保存済みの希望モードとIPは維持する。公開URLのQRコード直下には、公共LANでの利用禁止、URL共有による操作リスク、グローバルIP一致時だけ再公開されることを示す注意文を表示する。
 - MCP endpoint は Tauri の Rust メインプロセス内の AI SDK V7 compatible Streamable HTTP server で提供する。
 - MCP server は Tauri の Rust メインプロセス内で動作し、release 配布物は `musical-node` externalBin や `mcp/server.mjs` を含めない。Windows を含む全 platform で MCP 有効時も追加 process を起動しない。
 - リポジトリルートを Agent Plugins 1.0.0 package とし、`plugin.json` で正規 schema と Musical 自身の version を宣言し、`mcp.json` から loopback の `/mcp` を `streamable-http` server として公開する。
-- `/mcp` は Streamable HTTP の `POST` と session終了用 `DELETE` をメインプロセス内で直接処理する。server event streamは公開せず、`GET /mcp` にはHTML fallbackではなく`405 Method Not Allowed`と`Allow: POST, DELETE`を返す。
+- `/mcp` は Streamable HTTP の `POST` と session終了用 `DELETE` をメインプロセス内で直接処理する。ブラウザの `GET /mcp` は接続プロンプトを表示するトップ画面を返し、`?tool=名前` で各ツールの説明、入力スキーマ、自動生成した引数フォームとJSON直接編集、実行結果を表示する。フォームはMCPのJSON Schemaから生成し、実行前にスキーマ検証する。説明と画面操作文言は対応する10言語で表示し、言語を切り替えられる。server event streamは公開せず、`Accept: text/event-stream` のGETには`405 Method Not Allowed`と`Allow: POST, DELETE`を返す。
 - MCP endpoint は loopback request だけを受け付け、clientごとのsessionを管理する。
 - MCP tools は player/library read、album/track/artist discovery、semantic/hybrid search、気分推薦、`get_track_lyrics_analysis` による歌詞感情分析read、playback/queue command、favorites、playlist mutation、tag/artwork/user-state mutation を公開し、AI SDK `createMCPClient` で tool discovery、引数転送、`structuredContent` を検証する。
 - ブラウザバックエンドモードでは、ブラウザが再生を所有せず、デスクトップへ remote player command を送る。

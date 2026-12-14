@@ -139,6 +139,7 @@ Tauri setup 時に local server を開始し、desktop/browser/Fire TV の接続
 - `GET /api/mcp-settings`
 - `POST /api/mcp-settings`
 - `POST /api/_mcp/tools/{toolName}` internal bridge, loopback + token only
+- `GET /mcp` browser tool inspector, loopback only
 - `POST /mcp` in-process MCP Streamable HTTP, loopback only
 - `GET /tv`
 - `GET /tv/sessions/{sessionId}` WebSocket
@@ -151,7 +152,8 @@ Tauri setup 時に local server を開始し、desktop/browser/Fire TV の接続
 - `/mcp` と `/api/mcp-settings` は LAN access と独立して local-only のままにする。
 - Tauri は `settings.json` の `remoteAccessMode`、`remoteAccessGlobalIp`、`mcpEnabled`、`sidebarCollapsed` を Config として保持する。LAN/public を明示的に有効化すると、HTTPSのipify IPv4 endpointで現在のグローバルIPを取得してモードと一緒に保存する。local server は frontend 起動前に保存IPと現在IPを比較し、一致時だけLAN runtime stateを復元する。public dev tunnelも同じ比較を通過したモードだけをfrontend hydration後に復元する。IP未保存、取得失敗、不一致はOFFとして扱うが、保存済みモードとIPは消去せず、信頼済みネットワークへ戻った次回起動時に再評価する。Web runtime は同じ利用者設定を `musical.remoteAccessMode`、`musical.remoteAccessGlobalIp`、`musical.mcpEnabled`、`musical.sidebarCollapsed` の local storage へ保存し、同じfail-closed比較を行う。
 - MCP enabled 時、Tauri の Rust メインプロセスが `/mcp` の Streamable HTTP `POST` / `DELETE`、session、tool discovery、tool call を直接処理する。Windows を含む配布版は `musical-node` sidecar や別の MCP runtime process を起動しない。
-- Musicalはserver-initiated event streamを使わないため、`GET /mcp` はSPAへfallbackさせず`405 Method Not Allowed`と`Allow: POST, DELETE`を返す。
+- サイドバーのMCPエンドポイントは幅を制限した読み取り専用入力欄に表示し、長いURLはホバーまたはフォーカス時に入力欄内を横スクロールさせる。横のコピーボタンはコピーする接続プロンプト全文をホバーまたはフォーカス時のツールチップ内に読み取り専用テキスト欄として表示する。ツールチップ本体は白を基調とし、境界と見出しのアクセントに選択中のテーマ色を使う。テキスト欄の背景はテーマに応じた淡い色にする。APIから取得した現在のURLをStreamable HTTP接続の説明に埋め込み、コピー結果を画面に表示する。
+- `GET /mcp` はブラウザ向けの専用React画面へルーティングし、MCPの`initialize`、`tools/list`、`tools/call`を同一originから呼ぶ。トップ画面にサイドバーと同じ接続プロンプトとコピー操作を表示し、ページ上部のタイトルをトップへのリンクにする。左の一覧にはツールだけを表示する。広いviewportではヘッダーの囲み文字「Musical」、見出し、説明、言語、接続先を横一列にまとめ、ヘッダーの上と本文までの余白を同じ値にして、本文を残りの画面高さまで広げる。`?tool=名前` の個別画面にはツールの説明、入力スキーマ、引数入力、実行結果を表示する。引数フォームは`tools/list`の`inputSchema`から必須・任意、型、enum、数値範囲、配列、nullable値を生成し、JSON直接編集と切り替えられる。実行前には同じJSON Schemaで引数を検証し、フォームで表現できない将来のスキーマはJSON入力へフォールバックする。ツールの説明と画面操作文言は10言語へ翻訳し、画面内で言語を切り替えられるようにする。変更系ツールの実行前には確認を求め、画面を閉じるとsessionを終了する。MCP画面ではdesktop用のbody固定・スクロール禁止を解除する。広いviewportではツール一覧と詳細を画面内でそれぞれ縦スクロールできるようにし、狭いviewportではページ全体とツール一覧をそれぞれ縦スクロールできるようにする。大きなJSON結果は高さを制限した枠内でスクロールする。Musicalはserver-initiated event streamを使わないため、`Accept: text/event-stream` のGETは`405 Method Not Allowed`と`Allow: POST, DELETE`を返す。
 - tool catalog は TypeScript の Zod 定義から build 時に `src-tauri/mcp-tools.json` を生成し、Rust serverへ埋め込む。AI SDK V7 `@ai-sdk/mcp` client から `mcpClient.tools()` / `callTool()` で互換性を検証する。
 - MCP bridge の応答は専用のcompact projectionを使う。libraryはalbum detail（summaryとcompact track）とplaylist summaryだけを返し、検索・track系はsummaryまたはcompact trackを返す。`databasePath`、`lastScanPath`、file/artwork path、snapshot、refresh commandはMCP応答へ含めず、playback/UI commandは`{ commandId, commandType }`だけを返す。既存のlocal HTTP/Tauri API契約は変更しない。
 - `dev:public` と production/release build は Vite 起動・build 前後に MCP tool manifest を生成する。release bundle verifier は legacy `musical-node` と `mcp/server.mjs` が配布物へ混入していないことを確認する。

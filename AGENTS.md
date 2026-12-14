@@ -1,6 +1,7 @@
 # Agent Instructions
 
 - When adding or changing UI copy, update only the English and Japanese locale files (`src/locales/en.xml` and `src/locales/ja.xml`) during normal implementation.
+- Treat instructions about UI implementation, behavior, and appearance as requirements, not as copy to display. Do not add labels, badges, tooltips, or helper text that merely repeat instructions such as "read-only," "hover," or color and placement requests. Show such wording only when the user explicitly requests it as visible copy or it is necessary for users to understand the interface.
 - Run the app against the real Tauri/local backend by default. Enable mock data only for validation/test runs by setting `VITE_MOCK_DATA=true`.
 - For tasks with a graphics or visual-quality goal, verify against the real Tauri app. Before starting anything, check whether port `1420` or this workspace's `target/debug/musical` is already running. If the existing process is the real Tauri app for this workspace, reuse it and do not start another instance; only run `npm run tauri dev` when no reusable real app exists.
 - For every UI addition or modification based on a supplied image, screenshot, mockup, Figma frame, design board, or source capture, use the project `design-qa` skill after implementation and before declaring completion. Treat the supplied visual as the source of truth unless the user explicitly asks for a redesign.

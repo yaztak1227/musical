@@ -18,6 +18,8 @@ The package does not embed credentials. `mcp.json` declares only the loopback UR
 
 The app must remain running while the client uses Musical tools. If the app is stopped or MCP is disabled, the plugin remains valid but the MCP connection is unavailable.
 
+Open `http://127.0.0.1:1422/mcp` in a browser while the MCP server is enabled. The top page shows a copyable MCP connection prompt. Select a tool to open its `?tool=name` page with a description, input schema, generated argument form, JSON editor, and call result. The form is derived from the tool's JSON Schema and validates arguments before the call; JSON editing remains available for schemas the form cannot represent. The inspector supports all ten app languages with a language selector. Calls that change playback, library data, or files ask for confirmation. The inspector closes its MCP session when the page closes.
+
 The MCP Streamable HTTP server runs in the Tauri Rust main process. Release
 desktop packages do not ship or start a `musical-node` external binary.
 The installed app therefore does not require system Node; this directory

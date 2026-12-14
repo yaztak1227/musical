@@ -161,6 +161,91 @@ h2 {
   overflow-wrap: anywhere;
 }
 
+.mcp-endpoint {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mcp-endpoint-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--app-muted);
+  font-size: 0.82rem;
+}
+
+.mcp-endpoint-field input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--foreground);
+  background: var(--background);
+  font-size: 0.82rem;
+}
+
+.mcp-prompt-tooltip {
+  z-index: 100;
+  box-sizing: border-box;
+  width: min(420px, calc(100vw - 24px));
+  max-height: min(60vh, 360px);
+  padding: 0;
+  border: 1px solid color-mix(in oklch, var(--primary) 30%, white);
+  border-top: 3px solid var(--primary);
+  border-radius: 12px;
+  color: oklch(0.18 0.01 260);
+  background: white;
+  box-shadow: 0 14px 32px rgb(0 0 0 / 20%);
+}
+
+.mcp-prompt-tooltip-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 11px 13px;
+  border-bottom: 1px solid color-mix(in oklch, var(--primary) 20%, white);
+  background: white;
+  font-size: 0.88rem;
+}
+
+.mcp-prompt-tooltip-header svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: color-mix(in oklch, var(--primary) 82%, black);
+}
+
+.mcp-prompt-tooltip-header strong {
+  min-width: 0;
+  font-weight: 750;
+}
+
+.mcp-prompt-preview {
+  display: block;
+  box-sizing: border-box;
+  width: calc(100% - 24px);
+  height: min(180px, 40vh);
+  min-height: 120px;
+  margin: 12px;
+  padding: 11px 12px;
+  border: 1px solid color-mix(in oklch, var(--border) 76%, var(--primary));
+  border-radius: 8px;
+  outline-offset: 2px;
+  color: var(--foreground);
+  background: color-mix(in oklch, var(--background) 95%, var(--primary));
+  font: inherit;
+  font-size: 0.84rem;
+  line-height: 1.6;
+  resize: none;
+}
+
 .scan-loading-rail {
   position: relative;
   display: grid;

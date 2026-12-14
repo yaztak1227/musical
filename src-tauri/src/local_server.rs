@@ -1113,8 +1113,15 @@ where
 
     Some(match request.method.as_str() {
         "POST" | "DELETE" => proxy(request),
+        "GET" if accepts_mcp_inspector(request) => frontend_response("/mcp"),
         _ => mcp_method_not_allowed_response(),
     })
+}
+
+fn accepts_mcp_inspector(request: &Request) -> bool {
+    let accept = request.headers.get("accept").map(String::as_str).unwrap_or("*/*");
+    !accept.contains("text/event-stream")
+        && (accept.contains("text/html") || accept.contains("*/*"))
 }
 
 fn track_lyrics_analysis_response<F>(request: &Request, analyze: F) -> Vec<u8>
@@ -3543,7 +3550,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_route_claims_get_before_the_spa_fallback() {
+    fn mcp_route_serves_browser_inspector_without_claiming_sse() {
         let remote_state = Arc::new(RemoteServerStateStore::new(RemoteServerState {
             mcp_enabled: true,
             ..RemoteServerState::default()
@@ -3557,17 +3564,29 @@ mod tests {
             is_local: true,
         };
         let response = route_mcp_request(&request, &remote_state, |_| {
-            panic!("GET must not be proxied to the MCP sidecar")
+            panic!("GET must not be proxied to the MCP handler")
         })
         .expect("the MCP route must claim GET /mcp");
         let response_text = String::from_utf8_lossy(&response);
 
-        assert!(response_text.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
-        assert!(response_text.contains("Allow: POST, DELETE\r\n"));
-        assert!(response_text
-            .contains("Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n"));
-        assert!(response_text.contains("Content-Type: text/plain; charset=utf-8\r\n"));
-        assert!(!response_text.contains("Content-Type: text/html"));
+        assert!(response_text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response_text.contains("Content-Type: text/html; charset=utf-8\r\n"));
+
+        let sse_request = Request {
+            headers: HashMap::from([("accept".to_owned(), "text/event-stream".to_owned())]),
+            method: request.method.clone(),
+            path: request.path.clone(),
+            query: request.query.clone(),
+            body: request.body.clone(),
+            is_local: request.is_local,
+        };
+        let sse_response = route_mcp_request(&sse_request, &remote_state, |_| {
+            panic!("SSE GET must not be proxied to the MCP handler")
+        })
+        .expect("the MCP route must claim SSE GET /mcp");
+        let sse_response_text = String::from_utf8_lossy(&sse_response);
+        assert!(sse_response_text.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+        assert!(sse_response_text.contains("Allow: POST, DELETE\r\n"));
 
         let spa_request = Request {
             path: "/player".to_owned(),

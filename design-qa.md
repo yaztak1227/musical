@@ -267,3 +267,100 @@ The already-running real workspace development process was re-verified without l
 The process and local backend remain alive. The 2026-08-11 preflight again returned `visibleWindowCount=[ NULL ]` for the exact verified LaunchServices entry. Computer Use was not invoked in this iteration because the required preflight found no existing window to target; prior exact-bundle attempts returned `cgWindowNotFound`. No installed copy, display-name target, AI-test launcher, or second Tauri launcher was used. Therefore a fresh latest real-Tauri capture, same-state comparison, and final independent pass/fail review are unavailable.
 
 final result: blocked
+
+---
+
+# Design QA — MCP inspector compact header
+
+## Evidence
+
+- Source visual truth: `/var/folders/r0/jzj3sbjn0rgc7kp9kbzpk3nh0000gn/T/codex-clipboard-263a55c4-f061-43f0-8907-c96e2bffd1af.png` (top-of-page capture, 2976 × 356 pixels).
+- Fresh implementation screenshot: `/Users/takumi/.codex_lb/visualizations/2026/12/14/01a2720d-2569-7433-a2f4-a5f638d25752/mcp-compact-header.jpg`.
+- Full-view comparison input: `/Users/takumi/.codex_lb/visualizations/2026/12/14/01a2720d-2569-7433-a2f4-a5f638d25752/mcp-full-comparison.jpg` (source on left, full implementation on right).
+- Focused header comparison input: `/Users/takumi/.codex_lb/visualizations/2026/12/14/01a2720d-2569-7433-a2f4-a5f638d25752/mcp-header-comparison.jpg` (source on left, implementation on right, both normalized to 1512 pixels wide).
+- Viewport: 1512 × 827 CSS pixels, Japanese locale, light theme, `/mcp` top page, 51 available tools.
+- Runtime: Chrome connected to this workspace's already-running real Tauri local backend on port 1422.
+
+The supplied image shows the prior header and only the top of the body. The requested change intentionally compresses the header and moves the body upward. The full-view comparison judges the new body space; the focused comparison checks retained elements and alignment.
+
+## Comparison history
+
+1. Moved the top link to the page title and removed the extra entry from the left tool list.
+2. Arranged the brand, title, description, language control, and endpoint on one desktop row. Reduced title size and header spacing; let the body fill the remaining viewport height. Captured the fresh real-backend screenshot above.
+3. A fresh independent read-only reviewer compared both combined inputs and returned `passed`, with no actionable P0, P1, or P2 finding.
+
+## Findings
+
+- P0: none.
+- P1: none.
+- P2: none.
+- P3: none.
+- The source does not show the full body, so its detailed content cannot be compared directly.
+
+## Required fidelity surfaces
+
+- Fonts and typography: the title remains the dominant label, with readable brand, description, and controls after the intentional size reduction.
+- Spacing and layout rhythm: the header measures 34px high; the body begins at 90px from the viewport top and extends to 785px. All header elements fit on one row at the reference width.
+- Colors and visual tokens: the light background, dark text, mauve brand accent, input borders, and body panel remain consistent with the source.
+- Image quality and assets: the target header contains no image asset, icon, or illustration requiring replacement.
+- Copy and content: Japanese title, description, language control, endpoint, and body prompt remain present. The left list contains 51 tools and no top-page entry.
+- Responsive check: at 1024px and 390px widths, there is no horizontal overflow; the narrow page remains vertically scrollable.
+
+## Verification
+
+- `npm run build`: passed.
+- Title link opened `/mcp`; the left list displayed 51 tool buttons and no top-page button.
+- `git diff --check`: passed.
+
+final result: passed
+
+---
+
+# Design QA — MCP inspector balanced header and Musical badge
+
+## Evidence
+
+- Source visual truth: `/var/folders/r0/jzj3sbjn0rgc7kp9kbzpk3nh0000gn/T/codex-clipboard-263a55c4-f061-43f0-8907-c96e2bffd1af.png` (2976 × 356 top-of-page capture).
+- Fresh implementation screenshot: `/Users/takumi/.codex_lb/visualizations/2026/12/14/01a2720d-2569-7433-a2f4-a5f638d25752/mcp-musical-badge-scoped.jpg`.
+- Tool-detail screenshot: `/Users/takumi/.codex_lb/visualizations/2026/12/14/01a2720d-2569-7433-a2f4-a5f638d25752/mcp-musical-badge-detail.jpg`.
+- Narrow-width full-page screenshot: `/Users/takumi/.codex_lb/visualizations/2026/12/14/01a2720d-2569-7433-a2f4-a5f638d25752/mcp-mobile-full.png` (375 × 1047 image pixels from a 390 × 827 CSS viewport override; the 15px difference is the browser scrollbar).
+- Full-view combined comparison: `/Users/takumi/.codex_lb/visualizations/2026/12/14/01a2720d-2569-7433-a2f4-a5f638d25752/mcp-badge-scoped-full-comparison.jpg`.
+- Focused header combined comparison: `/Users/takumi/.codex_lb/visualizations/2026/12/14/01a2720d-2569-7433-a2f4-a5f638d25752/mcp-badge-scoped-header-comparison.jpg`.
+- Viewport and state: 1512 × 827 desktop and 390 × 827 narrow CSS pixels; Japanese, light theme, `/mcp` top page, 51 tools, no hover state. Chrome loaded the page from the already-running workspace Tauri local backend on port 1422.
+
+The source is an earlier, taller header crop. The user explicitly requested a compact horizontal header, balanced space above and below it, and replacement of `Musical / MCP` with an outlined `Musical` badge. The combined inputs compare those intentional changes and the retained visual language.
+
+## Comparison history
+
+1. The first compact header left 42px above it and 14px between it and the body. This uneven rhythm was identified by the user.
+2. A shared gap was applied above the header and before the body. Fresh real-backend measurement shows 20px in both places and a 20px bottom gap, with no horizontal overflow. The body begins at 74px and has 733px of height.
+3. The brand text was reduced to `Musical`, given a 1px mauve outline, and kept in the same row. A new screenshot and both combined comparisons were captured from the updated build.
+4. A first read-only reviewer inspected the combined full and focused images and returned `passed`, with no actionable P0, P1, or P2 finding.
+5. Set the badge width to its content width so the outline stays compact when the header stacks on narrow screens. Rebuilt, captured fresh desktop and narrow screenshots, regenerated both combined comparisons, and obtained a second fresh read-only review. It returned `passed` with no actionable P0, P1, or P2 finding.
+6. Found that the eyebrow class is also used on the tool detail heading. Scoped the box styles to the header so only `Musical` is outlined, rebuilt, captured fresh top, tool-detail, and narrow screenshots, and regenerated the combined comparisons. The detail eyebrow now has no border and retains uppercase styling.
+7. Independent review found the narrow viewport screenshot was cropped to 390 × 199 pixels by the viewport screenshot API, preventing mobile visual judgment. Recaptured the current build with the full-page screenshot API at the same CSS viewport, confirmed the resulting 375 × 1047 image dimensions, and reviewed the actual visible mobile composition.
+8. A fresh read-only reviewer opened the corrected mobile image, the current desktop combined comparisons, and the detail screenshot. It returned `passed` with no actionable P0, P1, or P2 finding.
+
+## Findings
+
+- P0: none.
+- P1: none.
+- P2: none.
+- P3: none.
+- The source crop does not show the body interior, so its detailed contents are outside direct image comparison.
+
+## Required fidelity surfaces
+
+- Fonts and typography: the bold title remains the main heading; the outlined `Musical` badge is legible and retains the source's accent color.
+- Spacing and layout rhythm: all header elements fit on one desktop row; 20px gaps above and below the header balance the composition while enlarging the body. At 390px width, both gaps are 16px and the badge remains 65px wide.
+- Colors and visual tokens: background, text, mauve accent, borders, and panel styling remain consistent with the supplied visual.
+- Image quality and assets: the source header contains no image, icon, or illustration to reproduce.
+- Copy and content: `MCP` was removed only from the brand badge; the title, description, language control, endpoint, and tool count remain visible. The tool-detail eyebrow retains its original presentation.
+
+## Verification
+
+- `npm run build` with Node 24: passed, including the agent-plugin prebuild tests.
+- Real-backend Chrome DOM and screenshots: `Musical` only, 1px border, 20px desktop top and body gap, 16px narrow top and body gap, no horizontal overflow at either width.
+- `git diff --check`: passed.
+
+final result: passed

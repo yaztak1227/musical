@@ -1,5 +1,6 @@
-import type { CSSProperties, ReactNode } from "react";
-import { ChevronDown, FolderCog, ListMusic, Palette, PanelLeftClose, PanelLeftOpen, Settings2, Wifi } from "lucide-react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Check, ChevronDown, Copy, FolderCog, ListMusic, Palette, PanelLeftClose, PanelLeftOpen, Settings2, Wifi } from "lucide-react";
+import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { getLocaleLabel, locales, type Locale } from "@/i18n";
@@ -67,6 +68,53 @@ export function LibrarySidebar({
   t,
   themeName,
 }: LibrarySidebarProps) {
+  const [mcpCopyStatus, setMcpCopyStatus] = useState<"copied" | "error" | null>(null);
+  const mcpEndpointRef = useRef<HTMLInputElement>(null);
+  const mcpScrollFrameRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (mcpScrollFrameRef.current !== null) cancelAnimationFrame(mcpScrollFrameRef.current);
+  }, []);
+
+  function stopMcpEndpointScroll() {
+    if (mcpScrollFrameRef.current !== null) cancelAnimationFrame(mcpScrollFrameRef.current);
+    mcpScrollFrameRef.current = null;
+    if (mcpEndpointRef.current) mcpEndpointRef.current.scrollLeft = 0;
+  }
+
+  function startMcpEndpointScroll() {
+    const input = mcpEndpointRef.current;
+    if (!input) return;
+    stopMcpEndpointScroll();
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+    input.scrollLeft = Number.MAX_SAFE_INTEGER;
+    const distance = input.scrollLeft;
+    input.scrollLeft = 0;
+    if (distance <= 0) return;
+
+    const duration = Math.max(1500, distance * 30);
+    let startedAt: number | null = null;
+    const animate = (now: number) => {
+      startedAt ??= now;
+      const progress = Math.min((now - startedAt) / duration, 1);
+      input.scrollLeft = distance * progress;
+      mcpScrollFrameRef.current = progress < 1 ? requestAnimationFrame(animate) : null;
+    };
+    mcpScrollFrameRef.current = requestAnimationFrame(animate);
+  }
+
+  async function copyMcpPrompt() {
+    if (!mcpUrl) return;
+
+    try {
+      await navigator.clipboard.writeText(t("mcp.connectionPrompt", { url: mcpUrl }));
+      setMcpCopyStatus("copied");
+    } catch {
+      setMcpCopyStatus("error");
+    }
+  }
+
   return (
     <section className="library-panel" aria-label={t("library.controls")}>
       <div className="sidebar-header">
@@ -207,11 +255,60 @@ export function LibrarySidebar({
                 {mcpError ? (
                   <p className="info-text">{t("mcp.error", { message: mcpError })}</p>
                 ) : isMcpEnabled && mcpUrl ? (
-                  <p className="info-text">{t("mcp.running", { url: mcpUrl })}</p>
+                  <div className="mcp-endpoint">
+                    <label className="mcp-endpoint-field">
+                      <span>{t("mcp.endpointLabel")}</span>
+                      <input
+                        dir="ltr"
+                        onBlur={stopMcpEndpointScroll}
+                        onFocus={startMcpEndpointScroll}
+                        onMouseEnter={startMcpEndpointScroll}
+                        onMouseLeave={stopMcpEndpointScroll}
+                        readOnly
+                        ref={mcpEndpointRef}
+                        type="text"
+                        value={mcpUrl}
+                      />
+                    </label>
+                    <TooltipPrimitive.Provider delayDuration={250}>
+                      <TooltipPrimitive.Root>
+                        <TooltipPrimitive.Trigger asChild>
+                          <Button
+                            aria-label={t("mcp.copyPrompt")}
+                            onClick={() => void copyMcpPrompt()}
+                            size="icon"
+                            type="button"
+                            variant="outline"
+                          >
+                            {mcpCopyStatus === "copied" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+                          </Button>
+                        </TooltipPrimitive.Trigger>
+                        <TooltipPrimitive.Portal>
+                          <TooltipPrimitive.Content className="mcp-prompt-tooltip" collisionPadding={12} side="right" sideOffset={8}>
+                            <div className="mcp-prompt-tooltip-header">
+                              <Copy aria-hidden="true" />
+                              <strong>{t("mcp.copyPrompt")}</strong>
+                            </div>
+                            <textarea
+                              aria-label={t("mcp.promptPreview")}
+                              className="mcp-prompt-preview"
+                              readOnly
+                              value={t("mcp.connectionPrompt", { url: mcpUrl })}
+                            />
+                          </TooltipPrimitive.Content>
+                        </TooltipPrimitive.Portal>
+                      </TooltipPrimitive.Root>
+                    </TooltipPrimitive.Provider>
+                  </div>
                 ) : (
                   <p className="info-text">{t("mcp.stopped")}</p>
                 )}
               </div>
+              {mcpCopyStatus && isMcpEnabled && mcpUrl ? (
+                <p className="info-text" role="status">
+                  {t(mcpCopyStatus === "copied" ? "mcp.promptCopied" : "mcp.promptCopyError")}
+                </p>
+              ) : null}
             </div>
           ) : null}
         </SidebarSection>

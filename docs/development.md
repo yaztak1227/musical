@@ -56,6 +56,7 @@ MCP packaging and runtime:
 
 - Development uses Node `24.15.0` for frontend tooling and to generate the MCP tool manifest from the TypeScript catalog.
 - The MCP Streamable HTTP server runs in the Tauri Rust main process. Release packages do not contain or start a `musical-node` external binary; builds generate only the embedded Rust tool manifest from the TypeScript catalog.
+- Development builds optimize the `sha2` dependency so first-use integrity checks for the pinned semantic-search model finish within MCP client timeouts. The model is still verified before and after loading.
 - No runtime sidecar path is resolved. The MCP URL, settings, and 51-tool catalog are unchanged.
 - The base Tauri config always contains a non-null updater plugin config so an ordinary release build can start. The Windows release workflow overlays the signed updater endpoint and public key.
 - CI checks the MCP catalog and Rust protocol tests without staging or starting `musical-node`, and verifies that real bundles contain the frontend and NOTICE files but no legacy Node sidecar assets. The release app smoke test starts the built executable and verifies MCP initialization, tool discovery, and a Rust tool call. Run `npm run test:mcp:dev-server` separately to test the development-only JavaScript MCP server.
