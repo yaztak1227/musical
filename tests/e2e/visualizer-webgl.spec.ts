@@ -25,31 +25,167 @@ async function openPlayingVisualizer(page: Page) {
   await expect(page.getByRole("dialog", { name: "Player visualizer" })).toBeVisible();
 }
 
-test("keeps DNA Helix as Aurora-colored filament bundles instead of neon rails", async () => {
+test("builds DNA Helix from a single upright pair of Aurora curtains with fine connecting filaments", async () => {
   const source = await readFile(helixSourceUrl, "utf8");
   const fragmentShader = source.match(/const fragmentShader = `([\s\S]*?)`;/)?.[1];
   expect(fragmentShader, "DNA Helix fragment shader source").toBeDefined();
 
   expect(source).toContain("const shaderColorCount = 8;");
   expect(fragmentShader).toContain("uniform vec3 uColors[8];");
-  expect(fragmentShader).toContain("const int STRAND_FILAMENT_COUNT = 6;");
-  expect(fragmentShader).toContain("const int RUNG_FILAMENT_COUNT = 3;");
   expect(fragmentShader).toContain("const float MAX_OUTPUT_ALPHA = 0.84;");
   expect(fragmentShader).toContain("const float MAX_OUTPUT_CHANNEL = 0.88;");
-  expect(fragmentShader).toContain(
-    "for (int filament = 0; filament < STRAND_FILAMENT_COUNT; filament++)",
-  );
-  expect(fragmentShader).toContain(
-    "for (int filament = 0; filament < RUNG_FILAMENT_COUNT; filament++)",
-  );
-  expect(fragmentShader).toMatch(/float longWander\s*=\s*sin/);
-  expect(fragmentShader).toMatch(/float fineFlutter\s*=\s*sin/);
-  expect(fragmentShader).toContain("historyFrequencyEnergy(historyIndex, filamentBandProgress)");
-  expect(fragmentShader).toContain("historyFrequencyRise(historyIndex, filamentBandProgress)");
-  expect(fragmentShader).toContain("vec3 rungColor = helixColor(clamp(rungProgress");
+  expect(fragmentShader).toContain("float along = uv.y;");
+  expect(fragmentShader).toContain("float localX = (uv.x - 0.5) / width;");
+  expect(fragmentShader).toContain("float row = clamp(along * 31.0 + uHistoryPhase");
+  expect(fragmentShader).toContain("float left = wavefront(row,");
+  expect(fragmentShader).toContain("float right = wavefront(row,");
+  expect(fragmentShader).toContain("float ridge = center + side * offset");
+  expect(fragmentShader).toContain("float facing = 0.5 + side * cos(phase)");
+  expect(fragmentShader).toContain("vec2 history = bandHistory(row, frequency);");
+  expect(fragmentShader).toContain("float fineFilaments = pow(");
+  expect(fragmentShader).toContain("float hairFilaments = pow(");
+  expect(fragmentShader).toContain("float strandBottomMask =");
+  expect(fragmentShader).toContain("float linkIntensity = bridge * span");
   expect(fragmentShader).toContain("float highlightCompression = smoothstep");
   expect(fragmentShader).toContain("clamp(accumulated, 0.0, MAX_OUTPUT_CHANNEL)");
   expect(fragmentShader).not.toContain("float position = fract(progress)");
+});
+
+test("moves a single DNA attack upward and outward with the visual clock frozen", async ({ page }) => {
+  await page.goto("/");
+  const response = await page.evaluate(async () => {
+    const modulePath = "/src/lib/helixWebgl.ts";
+    const { FrequencyHelixWebGLVisualizer } = await import(/* @vite-ignore */ modulePath);
+    const canvas = document.createElement("canvas");
+    canvas.style.width = "720px";
+    canvas.style.height = "420px";
+    document.body.append(canvas);
+    const visualizer = new FrequencyHelixWebGLVisualizer(canvas);
+    const sample = document.createElement("canvas");
+    sample.width = canvas.width;
+    sample.height = canvas.height;
+    const ctx = sample.getContext("2d", { willReadFrequently: true })!;
+    const bands = new Float32Array(8);
+    const input = {
+      audioBands: bands, audioFrequencyData: new Uint8Array(256), motionScale: 0,
+      palette: [[55, 216, 210], [120, 135, 255], [232, 94, 202]],
+    };
+    function capture(frame: number) {
+      ctx.clearRect(0, 0, sample.width, sample.height);
+      ctx.drawImage(canvas, 0, 0);
+      const pixels = ctx.getImageData(0, 0, sample.width, sample.height).data;
+      // Follow the band-4 wavefront well beyond the outline of the helix.
+      const y = Math.round((1 - frame / 31) * sample.height);
+      const dx = (frame / 31 * 0.73 + 0.04) * sample.height * 0.84;
+      let light = 0;
+      for (let j = y - 5; j <= y + 5; j++) {
+        for (let i = -30; i <= 30; i++) {
+          const p = (j * sample.width + Math.round(sample.width / 2 + dx) + i) * 4;
+          light += pixels[p + 3] ?? 0;
+        }
+      }
+      return light;
+    }
+    function run(amplitude: number) {
+      visualizer.reset();
+      for (let frame = 0; frame <= 23; frame++) {
+        bands[4] = frame === 1 ? amplitude : 0;
+        visualizer.renderFrame({ ...input, time: frame * 58 });
+      }
+      return { front: capture(22), behind: capture(16) };
+    }
+    const quiet = run(0);
+    const pulse = run(1);
+    visualizer.dispose();
+    canvas.remove();
+    return { front: pulse.front - quiet.front, behind: pulse.behind - quiet.behind };
+  });
+  expect(response.front).toBeGreaterThan(1500);
+  expect(response.front).toBeGreaterThan(Math.abs(response.behind) * 2);
+});
+
+test("sends stronger DNA attacks farther from both sides of the helix", async ({ page }) => {
+  await page.goto("/");
+  const response = await page.evaluate(async () => {
+    const rendererPath = "/src/lib/helixWebgl.ts";
+    const attacksPath = "/src/lib/helixAttacks.ts";
+    const { FrequencyHelixWebGLVisualizer } = await import(/* @vite-ignore */ rendererPath);
+    const { HelixAttacks } = await import(/* @vite-ignore */ attacksPath) as typeof import("../../src/lib/helixAttacks");
+    const canvas = document.createElement("canvas");
+    canvas.style.width = "640px";
+    canvas.style.height = "400px";
+    document.body.append(canvas);
+    const visualizer = new FrequencyHelixWebGLVisualizer(canvas);
+    const sample = document.createElement("canvas");
+    sample.width = canvas.width;
+    sample.height = canvas.height;
+    const context = sample.getContext("2d", { willReadFrequently: true })!;
+    const bands = new Float32Array(8);
+    const input = {
+      audioBands: bands, audioFrequencyData: new Uint8Array(256), motionScale: 0,
+      palette: [[55, 216, 210], [120, 135, 255], [232, 94, 202]],
+    };
+    function capture() {
+      context.clearRect(0, 0, sample.width, sample.height);
+      context.drawImage(canvas, 0, 0);
+      const pixels = context.getImageData(0, 0, sample.width, sample.height).data;
+      const spacing = sample.height * 0.84;
+      let near = 0;
+      let left = 0;
+      let right = 0;
+      // Band 4 launches near mid-height. The older upward wave is below this region.
+      for (let y = Math.floor(sample.height * 0.30); y < sample.height * 0.49; y += 1) {
+        for (let x = 0; x < sample.width; x += 1) {
+          const local = (x - sample.width / 2) / spacing;
+          const alpha = pixels[(y * sample.width + x) * 4 + 3]!;
+          if (Math.abs(local) > 0.32 && Math.abs(local) < 0.50) near += alpha;
+          if (local < -0.46 && local > -0.76) left += alpha;
+          if (local > 0.46 && local < 0.76) right += alpha;
+        }
+      }
+      return { near, left, right };
+    }
+    function run(amplitude: number, { reducedMotion = false, pause = false } = {}) {
+      visualizer.reset();
+      bands[4] = 0;
+      visualizer.renderFrame({ ...input, time: 0, reducedMotion });
+      bands[4] = amplitude;
+      for (const time of [58, 145]) visualizer.renderFrame({ ...input, time, reducedMotion });
+      const early = capture();
+      for (const time of [232, 319]) visualizer.renderFrame({ ...input, time, reducedMotion });
+      const nearby = capture();
+      for (const time of [406, 493, 580]) visualizer.renderFrame({ ...input, time, reducedMotion });
+      const extended = capture();
+      visualizer.renderFrame({ ...input, reducedMotion, isActive: !pause, time: pause ? 581 : 1400 });
+      return { early, nearby, extended, settled: capture() };
+    }
+
+    function measure() {
+      return { medium: run(0.095), strong: run(1), paused: run(1, { pause: true }), reduced: run(1, { reducedMotion: true }) };
+    }
+    const updateAttacks = HelixAttacks.prototype.update;
+    try {
+      const actual = measure();
+      // Keep audio, timestamps, history and particles identical to isolate the emitted filaments.
+      HelixAttacks.prototype.update = function () { this.reset(); };
+      return { actual, control: measure() };
+    } finally {
+      HelixAttacks.prototype.update = updateAttacks;
+      visualizer.dispose();
+      canvas.remove();
+    }
+  });
+  const outer = ({ left, right }: { left: number; right: number }) => left + right;
+  const { actual, control } = response;
+  const strongReach = outer(actual.strong.extended) - outer(control.strong.extended);
+  expect(actual.medium.nearby.near - control.medium.nearby.near).toBeGreaterThan(350);
+  expect(actual.strong.extended.left - control.strong.extended.left).toBeGreaterThan(150);
+  expect(actual.strong.extended.right - control.strong.extended.right).toBeGreaterThan(150);
+  expect(strongReach).toBeGreaterThan(outer(actual.strong.early) - outer(control.strong.early) + 300);
+  expect(strongReach).toBeGreaterThan(outer(actual.medium.extended) - outer(control.medium.extended) + 300);
+  expect(actual.strong.settled).toEqual(control.strong.settled);
+  expect(actual.paused.settled).toEqual(control.paused.settled);
+  expect(actual.reduced.extended).toEqual(control.reduced.extended);
 });
 
 test("keeps Warp Hole built from eight filamented stream families instead of paired currents", async () => {
@@ -646,6 +782,30 @@ test("keeps the Aurora DNA rainbow saturated without white clipping", async ({ p
     const pixels = context.getImageData(0, 0, sample.width, sample.height).data;
     const hueBins = new Uint32Array(8);
     const luminanceHistogram = new Uint32Array(256);
+    // One continuous upright helix with fainter tails and crosswise fibers.
+    let coveredRows = 0;
+    let sideLight = 0;
+    let centerLight = 0;
+    let horizontalContrast = 0;
+    let verticalContrast = 0;
+    const light = (offset: number) => ((pixels[offset] ?? 0) + (pixels[offset + 1] ?? 0)
+      + (pixels[offset + 2] ?? 0)) * (pixels[offset + 3] ?? 0) / (3 * 255);
+    for (let y = 1; y < sample.height; y++) {
+      let visible = false;
+      for (let x = 1; x < sample.width; x++) {
+        const offset = 4 * (y * sample.width + x);
+        const value = light(offset);
+        const distance = Math.abs(x / sample.width - 0.5);
+        if (distance < 0.15) {
+          if (value > 32) visible = true;
+          centerLight += value;
+          horizontalContrast += Math.abs(value - light(offset - 4));
+          verticalContrast += Math.abs(value - light(offset - 4 * sample.width));
+        }
+        if (distance > 0.23 && distance < 0.38) sideLight += value;
+      }
+      if (visible) coveredRows++;
+    }
     let maximumAlpha = 0;
     let nearWhitePixels = 0;
     let saturatedPixels = 0;
@@ -687,6 +847,8 @@ test("keeps the Aurora DNA rainbow saturated without white clipping", async ({ p
     }
     return {
       captureDataUrl: shouldCapture ? sample.toDataURL("image/png") : null,
+      coverage: coveredRows / sample.height,
+      centerLight, sideLight, horizontalContrast, verticalContrast,
       luminanceP99,
       maximumAlpha,
       nearWhitePixels,
@@ -706,6 +868,9 @@ test("keeps the Aurora DNA rainbow saturated without white clipping", async ({ p
     );
   }
 
+  expect(metrics.coverage).toBeGreaterThan(0.85);
+  expect(metrics.sideLight).toBeLessThan(metrics.centerLight * 0.38);
+  expect(metrics.verticalContrast).toBeGreaterThan(metrics.horizontalContrast * 1.3);
   expect(metrics.maximumAlpha).toBeLessThanOrEqual(Math.ceil(0.84 * 255));
   expect(metrics.luminanceP99).toBeLessThanOrEqual(Math.round(255 * 0.78));
   expect(metrics.nearWhitePixels).toBeLessThan(metrics.pixelCount * 0.001);

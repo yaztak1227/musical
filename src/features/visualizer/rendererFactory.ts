@@ -16,6 +16,7 @@ export type { VisualizerCanvasRenderInput, VisualizerCanvasRenderer } from "./ty
 export type VisualizerCanvasRendererMap = Partial<Record<VisualizerMode, VisualizerCanvasRenderer>>;
 
 export type VisualizerRendererFactoryOptions = {
+  lyricMood?: number;
   mode: VisualizerMode;
   palette: VisualizerPalette;
   auroraPalette: VisualizerPalette;
@@ -44,6 +45,7 @@ function createCanvasInput(
   isIdle: boolean,
 ): VisualizerCanvasRenderInput {
   return {
+    lyricMood: options.lyricMood,
     context: options.context,
     values,
     width: options.width(),

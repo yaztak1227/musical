@@ -166,6 +166,13 @@ function publicDevTunnelPlugin() {
       });
 
       server.middlewares.use((request, response, next) => {
+        const path = request.url?.split("?", 1)[0];
+        const desktopOnly = path === "/api/tv/handoff" || path === "/api/party/host"
+          || (path === "/api/player_state" && request.method === "POST");
+        if (desktopOnly && !isLocalControlRequest(request)) {
+          sendJson(response, 403, { error: "Only the desktop can access this endpoint." });
+          return;
+        }
         if (
           !request.url?.startsWith("/api/") ||
           request.url.startsWith(publicTunnelApiPath) ||

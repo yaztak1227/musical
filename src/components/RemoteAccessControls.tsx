@@ -1,7 +1,10 @@
 import type { TFunction } from "@/types/app";
-import type { RemoteAccessMode } from "@/lib/remoteAccess";
+import { isTauriRuntime as isDesktopHost } from "@/lib/backend";
+import type { RemoteAccessSelection } from "@/lib/remoteAccess";
+import { DevicePlaybackControls } from "./DevicePlaybackControls";
 
 type RemoteAccessControlsProps = {
+  isChangingMode: boolean;
   isLocalDevApiAvailable: boolean;
   isLocalDevEnabled: boolean;
   isPublicDevApiAvailable: boolean;
@@ -11,15 +14,16 @@ type RemoteAccessControlsProps = {
   localDevError: string | null;
   localDevQrDataUrl: string | null;
   localDevUrl: string | null;
-  onRemoteAccessModeChange: (mode: RemoteAccessMode) => void;
+  onRemoteAccessModeChange: (mode: RemoteAccessSelection) => void;
   publicDevError: string | null;
   publicDevQrDataUrl: string | null;
   publicDevUrl: string | null;
-  remoteAccessMode: RemoteAccessMode;
+  remoteAccessMode: RemoteAccessSelection;
   t: TFunction;
 };
 
 export function RemoteAccessControls({
+  isChangingMode,
   isLocalDevApiAvailable,
   isLocalDevEnabled,
   isPublicDevApiAvailable,
@@ -38,7 +42,10 @@ export function RemoteAccessControls({
 }: RemoteAccessControlsProps) {
   if (!isTauriRuntime || (!isLocalDevApiAvailable && !isPublicDevApiAvailable)) return null;
 
-  const modes: RemoteAccessMode[] = isPublicDevApiAvailable ? ["off", "lan", "open"] : ["off", "lan"];
+  const modes: RemoteAccessSelection[] = ["off"];
+  if (isLocalDevApiAvailable && isDesktopHost) modes.push("guest");
+  if (isLocalDevApiAvailable) modes.push("lan");
+  if (isPublicDevApiAvailable) modes.push("open");
 
   return (
     <>
@@ -48,7 +55,7 @@ export function RemoteAccessControls({
             aria-pressed={remoteAccessMode === mode}
             className="remote-access-mode-button"
             data-active={remoteAccessMode === mode}
-            disabled={isPublicDevStarting && mode !== "open"}
+            disabled={isChangingMode || (isPublicDevStarting && mode !== "open")}
             key={mode}
             onClick={() => onRemoteAccessModeChange(mode)}
             type="button"
@@ -57,6 +64,13 @@ export function RemoteAccessControls({
           </button>
         ))}
       </div>
+
+      {remoteAccessMode === "guest" && localDevUrl ? (
+        <section className="remote-access-panel" aria-label={t("devicesExtra.partyMode")}>
+          <p className="remote-access-warning">{t("remoteAccess.guestDescription")}</p>
+          <DevicePlaybackControls key="guest" guestOnly accessUrl={localDevUrl} t={t} />
+        </section>
+      ) : null}
 
       {isLocalDevEnabled || localDevError ? (
         <section className="remote-access-panel" aria-label={t("remoteAccess.localLabel")}>
@@ -70,7 +84,7 @@ export function RemoteAccessControls({
                   : t("remoteAccess.localStarting")}
             </p>
           </div>
-          {localDevUrl ? (
+          {isLocalDevEnabled && localDevUrl ? (
             <>
               {localDevQrDataUrl ? (
                 <img className="remote-access-qr" src={localDevQrDataUrl} alt={t("remoteAccess.localQrAlt")} />
@@ -80,6 +94,7 @@ export function RemoteAccessControls({
               <a className="remote-access-link" href={localDevUrl} target="_blank" rel="noreferrer">
                 {t("remoteAccess.openLocalLink")}
               </a>
+              <DevicePlaybackControls accessUrl={localDevUrl} t={t} />
             </>
           ) : localDevError ? null : (
             <div className="remote-access-qr remote-access-qr-loading" aria-hidden="true" />

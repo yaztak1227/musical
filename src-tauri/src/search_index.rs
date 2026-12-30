@@ -3052,6 +3052,12 @@ fn search_build_lock() -> &'static Mutex<()> {
     SEARCH_BUILD_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+pub(crate) fn refresh_in_progress() -> bool {
+    search_refresh_state()
+        .lock()
+        .map_or(true, |state| state.active_library.is_some())
+}
+
 fn search_refresh_state() -> &'static Mutex<SearchRefreshState> {
     SEARCH_REFRESH_STATE.get_or_init(|| Mutex::new(SearchRefreshState::default()))
 }

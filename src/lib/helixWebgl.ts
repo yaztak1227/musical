@@ -1,7 +1,6 @@
 import {
   Color,
   Mesh,
-  NormalBlending,
   OrthographicCamera,
   PlaneGeometry,
   Scene,
@@ -10,6 +9,7 @@ import {
   Vector2,
   WebGLRenderer,
 } from "three";
+import { HelixAttacks, helixBandCount as bandCount, readHelixBand } from "./helixAttacks";
 
 type HelixColor = readonly [number, number, number];
 
@@ -27,15 +27,13 @@ export type HelixWebGLRenderFrame = {
 
 type UpdateControlledUniform<T> = { value: T; needsUpdate?: boolean };
 
-const bandCount = 8;
 const historyFrameCount = 32;
 const shaderColorCount = 8;
 const captureIntervalMs = 58;
 const activeRenderIntervalMs = 1000 / 30;
 const reducedMotionRenderIntervalMs = 1000 / 18;
 const idleRenderIntervalMs = 1000 / 15;
-const maximumPixelRatio = 1;
-const bandEdges = [0, 0.012, 0.025, 0.05, 0.095, 0.18, 0.31, 0.5, 0.72] as const;
+const maximumPixelRatio = 1.2;
 const fallbackHelixColor: HelixColor = [99, 230, 255];
 
 const vertexShader = `
@@ -47,34 +45,27 @@ const vertexShader = `
   }
 `;
 
+// Adapted from auroraWebgl. Each curtain follows one strand of the helix.
 const fragmentShader = `
   precision highp float;
 
   varying vec2 vUv;
   uniform float uActivity;
+  uniform bool uAttackActive;
+  uniform float uHistoryPhase;
+  uniform float uTransient;
   uniform float uBands[8];
+  uniform vec2 uAttacks[8];
   uniform vec3 uColors[8];
   uniform float uHistory[256];
-  uniform float uHistoryActivity[32];
   uniform float uReducedMotion;
   uniform vec2 uResolution;
   uniform float uTime;
-  uniform float uTransient;
 
-  const float PI = 3.141592653589793;
+
   const float TAU = 6.283185307179586;
-  const int HELIX_LAYER_COUNT = 3;
-  const int STRAND_FILAMENT_COUNT = 6;
-  const int RUNG_FILAMENT_COUNT = 3;
   const float MAX_OUTPUT_ALPHA = 0.84;
   const float MAX_OUTPUT_CHANNEL = 0.88;
-
-  float hash11(float value) {
-    value = fract(value * 0.1031);
-    value *= value + 33.33;
-    value *= value + value;
-    return fract(value);
-  }
 
   float hash21(vec2 point) {
     point = fract(point * vec2(123.34, 456.21));
@@ -93,40 +84,16 @@ const fragmentShader = `
     return mix(mix(a, b, local.x), mix(c, d, local.x), local.y);
   }
 
-  float fbm3(vec2 point) {
-    float noise = valueNoise(point) * 0.57;
-    point = mat2(1.62, 1.18, -1.18, 1.62) * point + vec2(4.7, 8.3);
-    noise += valueNoise(point) * 0.29;
-    point = mat2(1.54, 1.27, -1.27, 1.54) * point + vec2(9.1, 2.6);
-    noise += valueNoise(point) * 0.14;
-    return noise;
-  }
-
-  float fbm2(vec2 point) {
-    float noise = valueNoise(point) * 0.66;
-    point = mat2(1.62, 1.18, -1.18, 1.62) * point + vec2(4.7, 8.3);
-    noise += valueNoise(point) * 0.34;
-    return noise;
-  }
-
-  vec3 helixColor(float progress) {
-    float position = clamp(progress, 0.0, 0.9999) * 7.0;
-    if (position < 1.0) return mix(uColors[0], uColors[1], smoothstep(0.0, 1.0, position));
-    if (position < 2.0) return mix(uColors[1], uColors[2], smoothstep(0.0, 1.0, position - 1.0));
-    if (position < 3.0) return mix(uColors[2], uColors[3], smoothstep(0.0, 1.0, position - 2.0));
-    if (position < 4.0) return mix(uColors[3], uColors[4], smoothstep(0.0, 1.0, position - 3.0));
-    if (position < 5.0) return mix(uColors[4], uColors[5], smoothstep(0.0, 1.0, position - 4.0));
-    if (position < 6.0) return mix(uColors[5], uColors[6], smoothstep(0.0, 1.0, position - 5.0));
-    return mix(uColors[6], uColors[7], smoothstep(0.0, 1.0, position - 6.0));
-  }
-
-  float spatialColorProgress(float x, float progress, float layoutScale) {
-    float visibleHalfWidth = 0.78 * layoutScale + 0.32;
-    return clamp(
-      0.5 + x / max(0.2, visibleHalfWidth * 2.0) + (progress - 0.5) * 0.035,
-      0.0,
-      1.0
-    );
+  float fbm(vec2 point) {
+    float value = 0.0;
+    float amplitude = 0.52;
+    mat2 rotation = mat2(0.82, 0.57, -0.57, 0.82);
+    for (int octave = 0; octave < 5; octave++) {
+      value += amplitude * valueNoise(point);
+      point = rotation * point * 2.03 + vec2(7.1, 3.7);
+      amplitude *= 0.5;
+    }
+    return value;
   }
 
   float frequencyEnergy(float progress) {
@@ -152,503 +119,254 @@ const fragmentShader = `
     );
   }
 
-  float historyFrequencyRise(int rowIndex, float progress) {
-    int previousRowIndex = max(0, rowIndex - 1);
-    float position = clamp(progress, 0.0, 0.9999) * 7.0;
-    int firstBand = int(floor(position));
-    int secondBand = min(7, firstBand + 1);
-    int rowOffset = rowIndex * 8;
-    int previousRowOffset = previousRowIndex * 8;
-    float currentEnergy = mix(
-      uHistory[rowOffset + firstBand],
-      uHistory[rowOffset + secondBand],
-      fract(position)
-    );
-    float previousEnergy = mix(
-      uHistory[previousRowOffset + firstBand],
-      uHistory[previousRowOffset + secondBand],
-      fract(position)
-    );
-    return max(0.0, currentEnergy - previousEnergy);
+  vec3 auroraColor(float progress) {
+    float normalizedProgress = clamp(progress, 0.0, 0.9999);
+    float position;
+    if (normalizedProgress < 0.32) {
+      position = normalizedProgress / 0.32 * 2.0;
+    } else if (normalizedProgress < 0.55) {
+      position = 2.0 + (normalizedProgress - 0.32) / 0.23 * 2.0;
+    } else if (normalizedProgress < 0.75) {
+      position = 4.0 + (normalizedProgress - 0.55) / 0.2 * 1.5;
+    } else {
+      position = 5.5 + (normalizedProgress - 0.75) / 0.25 * 1.5;
+    }
+    if (position < 1.0) return mix(uColors[0], uColors[1], smoothstep(0.0, 1.0, position));
+    if (position < 2.0) return mix(uColors[1], uColors[2], smoothstep(0.0, 1.0, position - 1.0));
+    if (position < 3.0) return mix(uColors[2], uColors[3], smoothstep(0.0, 1.0, position - 2.0));
+    if (position < 4.0) return mix(uColors[3], uColors[4], smoothstep(0.0, 1.0, position - 3.0));
+    if (position < 5.0) return mix(uColors[4], uColors[5], smoothstep(0.0, 1.0, position - 4.0));
+    if (position < 6.0) return mix(uColors[5], uColors[6], smoothstep(0.0, 1.0, position - 5.0));
+    return mix(uColors[6], uColors[7], smoothstep(0.0, 1.0, position - 6.0));
+  }
+
+  // Each history sample travels from the bottom of the helix to the top.
+  // Interpolate both energy and positive changes, keeping each band's origin.
+  vec2 bandHistory(float row, float band) {
+    int base = int(floor(row));
+    float a = historyFrequencyEnergy(max(0, base - 1), band);
+    float b = historyFrequencyEnergy(base, band);
+    float c = historyFrequencyEnergy(min(31, base + 1), band);
+    return mix(vec2(b, max(0.0, b - a)), vec2(c, max(0.0, c - b)), fract(row));
+  }
+
+  float wavefront(float row, float origin) {
+    float envelope = 1.0 - smoothstep(0.46, 0.65, abs(origin - 0.5));
+    if (envelope == 0.0) return 0.0;
+    float onset = bandHistory(row, origin).y;
+    float cell = abs(fract(origin * 7.0 + 0.5) - 0.5);
+    return envelope * smoothstep(0.012, 0.20, onset) * (0.32 + exp(-cell * cell * 58.0));
+  }
+
+  float attackLight(int band, float along, float outward, float side) {
+    vec2 attack = uAttacks[band];
+    if (attack.x == 0.0) return 0.0;
+
+    // Low notes launch lower on the silhouette. The two sides splay differently.
+    float seed = hash21(vec2(float(band) + 6.1, side + 2.7));
+    float root = 0.86 - float(band) * 0.101 + (seed - 0.5) * 0.014;
+    float age = attack.y;
+    float impact = sqrt(attack.x);
+    float reach = (0.13 + impact * 0.59) * mix(0.87, 1.13, seed)
+      * (1.0 - pow(1.0 - age, 2.6));
+    if (outward > reach || outward < -0.012) return 0.0;
+
+    float distance = max(0.0, outward);
+    float progress = distance / max(0.012, reach);
+    float curve = root - distance * (0.09 + seed * 0.069)
+      + sin(distance * 12.0 - age * 5.0 + seed * 7.0) * distance * 0.022;
+    float fan = (along - curve) / (0.010 + distance * 0.042);
+    float envelope = 1.0 - smoothstep(0.40, 1.0, abs(fan));
+    float threads = pow(0.5 + 0.5 * sin(fan * 14.0 + seed * 9.0 + distance * 9.0), 8.0);
+    float crestDistance = (progress - 0.79) * 4.8;
+    float crest = exp(-crestDistance * crestDistance);
+    float tail = (0.29 + 0.55 * crest) * (1.0 - smoothstep(0.85, 1.0, progress));
+    float gain = smoothstep(0.018, 0.18, attack.x) * impact * 1.15;
+    return envelope * (0.10 + threads * 0.9) * tail * gain
+      * pow(1.0 - age, 1.37) * smoothstep(-0.012, 0.013, outward);
   }
 
   void main() {
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
     float aspect = uResolution.x / max(1.0, uResolution.y);
-    vec2 point = vec2((vUv.x - 0.5) * aspect, vUv.y - 0.5);
-    float layoutScale = clamp(aspect / 1.42, 0.62, 1.0);
-    float bottom = -0.53;
-    float top = 0.53;
-    float helixProgress = clamp((point.y - bottom) / (top - bottom), 0.0, 1.0);
-    float verticalMask = smoothstep(bottom, bottom + 0.055, point.y)
-      * (1.0 - smoothstep(top - 0.055, top, point.y));
-
-    if (verticalMask <= 0.0 || abs(point.x) > 0.78 * layoutScale + 0.32) {
+    // updateVisualTime already slows the clock for reduced motion.
+    float motion = uTime * 0.16;
+    // A single upright helix, sized relative to the shorter screen axis.
+    float along = uv.y;
+    float width = min(1.12, 0.84 / aspect);
+    float localX = (uv.x - 0.5) / width;
+    float edge = 1.0 - smoothstep(0.65, 1.15, abs(localX));
+    if (edge == 0.0) {
       gl_FragColor = vec4(0.0);
       return;
     }
 
-    float rowCoordinate = helixProgress * 31.0;
-    float rowNumber = floor(rowCoordinate + 0.5);
-    float rowProgress = rowNumber / 31.0;
-    float rowDistance = abs(helixProgress - rowProgress) * (top - bottom);
-    float rowDelta = point.y - mix(bottom, top, rowProgress);
-    int historyIndex = int(clamp(floor((1.0 - rowProgress) * 31.0 + 0.5), 0.0, 31.0));
-    float historyActivity = uHistoryActivity[historyIndex];
-    float bassEnergy = frequencyEnergy(0.08);
-    float midEnergy = frequencyEnergy(0.46);
-    float currentTreble = frequencyEnergy(0.82);
-    int previousHistoryIndex = max(0, historyIndex - 1);
-    float historyActivityRise = max(
-      0.0,
-      historyActivity - uHistoryActivity[previousHistoryIndex]
-    );
-    float motion = uTime;
-    float pixelSize = 1.0 / max(1.0, uResolution.y);
+    float movement = 1.0 - uReducedMotion * 0.8;
+    float age = 1.0 - along;
+    float row = clamp(along * 31.0 + uHistoryPhase, 0.0, 31.0);
+    float bass = frequencyEnergy(0.08);
+    float bassPulse = bandHistory(row, 0.08).y;
+    float density = min(mix(350.0, 250.0, uReducedMotion), uResolution.y * 0.62);
+    float broadNoise = fbm(vec2(along * 3.4, motion * 0.35));
+    float tailNoise = fbm(vec2(along * 18.0 - motion * 0.16, 4.7));
+    float center = sin(along * 5.7 + motion * 0.7) * 0.035 + (broadNoise - 0.5) * 0.064;
+    float phase = along * TAU * 2.48 + motion * 1.8
+      + sin(along * 6.8 + motion * 0.46) * 0.32;
+    float radius = 0.242 + (broadNoise - 0.5) * 0.032
+      + movement * (bass * 0.043 + min(0.018, bassPulse * 0.06) + uTransient * 0.02);
+    float offset = sin(phase) * radius;
+    float separation = abs(offset);
+    float across = abs(localX - center);
+    float bridge = 1.0 - smoothstep(separation - 0.012, separation + 0.012, across);
+    float span = smoothstep(0.012, 0.064, separation);
+    float paletteX = 0.462 + localX * 1.03 + (broadNoise - 0.5) * 0.12;
+    float frequency = clamp(0.5 + (localX - center) / (2.0 * radius), 0.0, 1.0);
+    float energy = frequencyEnergy(frequency) * 0.72 + uActivity * 0.28;
+    vec2 history = bandHistory(row, frequency);
+    float reactiveEnergy = smoothstep(0.045, 0.55, energy);
+    float signal = smoothstep(0.018, 0.62, history.x * 0.68 + energy * 0.32);
+    float rise = history.y * movement;
+
+    // The two halves of the helix share Aurora's folds, fine hairs and uneven
+    // tails. Each side has its own delayed, fainter curtain behind the ridge.
     vec3 accumulated = vec3(0.0);
     float accumulatedAlpha = 0.0;
-    float centralCenter = 0.0;
-    float centralRadius = 0.172 * layoutScale;
-    float sharedColorProgress = spatialColorProgress(point.x, helixProgress, layoutScale);
+    float strandLight = 0.0;
+    for (int layer = 0; layer < 4; layer++) {
+      float side = mod(float(layer), 2.0) * 2.0 - 1.0;
+      float depth = step(2.0, float(layer));
+      float layerPhase = float(layer) * 1.713;
+      float facing = 0.5 + side * cos(phase) * 0.5;
+      float ridge = center + side * offset
+        + (1.0 - depth) * (0.024 + sin(along * 11.8 - motion * 0.42 + layerPhase) * 0.018);
+      float ridgeDistance = abs(localX - ridge);
+      float foldNoise = fbm(vec2(along * 10.0 + layerPhase, ridgeDistance * 3.2 - motion * 0.48));
+      float reach = 0.31 + reactiveEnergy * 0.35 + min(0.24, rise * 1.3) + (tailNoise - 0.5) * 0.25
+        + sin(along * 9.0 + layerPhase) * 0.065;
+      float veilStrength = (0.43 + 0.34 * bridge) * (0.56 + 0.44 * smoothstep(0.0, 0.20, separation));
+      float body = veilStrength * (1.0 - smoothstep(reach * 0.46, reach, ridgeDistance + (foldNoise - 0.5) * 0.11));
 
-    // Two low-frequency flow fields create broad, translucent curtains instead
-    // of a flat halo. They are shared by every helix to keep the shader cheap.
-    vec2 fogPoint = vec2(
-      point.y * 3.65 - motion * 0.055,
-      point.x * 3.05 + sin(point.y * 5.1 + motion * 0.08) * 0.24
-    );
-    float fogLarge = fbm3(fogPoint);
-    float fogFine = fbm2(fogPoint * 2.08 + vec2(6.7, -motion * 0.035));
-    float fogFilaments = pow(
-      clamp(1.0 - abs(fogFine * 2.0 - 1.0), 0.0, 1.0),
-      3.4
-    );
+      float warpedY = along + (foldNoise - 0.5) * (0.017 + energy * 0.012)
+        + sin(ridgeDistance * 8.0 + layerPhase) * 0.004;
+      float finePhase = warpedY * density
+        + fbm(vec2(along * 28.0, motion * 0.42 + layerPhase)) * 15.0 + ridgeDistance * 7.0;
+      float fineFilaments = pow(0.5 + 0.5 * sin(finePhase), 11.0);
+      float hairFilaments = pow(0.5 + 0.5 * sin(finePhase * 1.91 + layerPhase * 2.7), 18.0);
+      float mediumFolds = pow(0.5 + 0.5 * sin(warpedY * 104.0 - motion + layerPhase), 4.8);
+      float filamentEnvelope = 0.16 + 0.84 * fbm(vec2(along * 7.4 + layerPhase, ridgeDistance * 1.9 - motion * 0.14));
+      float strandCell = floor(warpedY * density * 0.41);
+      float strandReach = reach * (0.4 + hash21(vec2(strandCell, layerPhase * 19.0)) * 0.78);
+      float strandBottomMask = 1.0 - smoothstep(strandReach * 0.58, strandReach, ridgeDistance + (foldNoise - 0.5) * 0.14);
+      float silk = fineFilaments * 1.22 * filamentEnvelope + hairFilaments * 0.88 + mediumFolds * 0.14;
+      float wisps = veilStrength * strandBottomMask * silk * (0.48 + signal * 1.04 + rise * 0.75)
+        + body * mediumFolds * (0.018 + signal * 0.12);
+      float diffuseCurtain = body * (0.12 + signal * 0.1) * (0.55 + foldNoise * 0.45);
 
-    float cyanVeil = exp(-abs(point.x + 0.29 * layoutScale) * 2.15);
-    float violetVeil = exp(-abs(point.x - 0.34 * layoutScale) * 2.05);
-    float curtainBody = (0.28 + fogLarge * 0.72 + fogFilaments * 0.46)
-      * (0.105 + uActivity * 0.08 + midEnergy * 0.055)
-      * mix(1.0, 0.72, uReducedMotion)
-      * verticalMask;
-    accumulated += helixColor(sharedColorProgress - 0.025) * curtainBody * cyanVeil;
-    accumulated += helixColor(sharedColorProgress + 0.035) * curtainBody * violetVeil;
-    accumulatedAlpha += curtainBody * (cyanVeil + violetVeil) * 0.28;
+      float ridgeCore = exp(-ridgeDistance * 112.0);
+      float shimmer = 0.5 + 0.5 * sin((localX - ridge) * 278.0 + foldNoise * 3.0);
+      ridgeCore += exp(-ridgeDistance * 47.0) * pow(shimmer, 4.0) * 0.33;
+      float ridgeHalo = exp(-ridgeDistance * 25.0);
+      float curtainHalo = exp(-ridgeDistance * 4.6)
+        * (1.0 - smoothstep(reach * 0.68, reach + 0.19, ridgeDistance))
+        * smoothstep(-0.075, 0.015, ridgeDistance);
+      float layerFade = mix(0.17, 0.47, depth) * (0.55 + 0.68 * facing);
+      float ridgeStrength = (1.18 + signal * 0.8) * (0.12 + depth * 0.88);
+      strandLight += ridgeCore * ridgeStrength * layerFade;
+      float intensity = (wisps + diffuseCurtain) * layerFade;
+      intensity += curtainHalo * (0.052 + signal * 0.054) * layerFade;
+      intensity += ridgeHalo * (0.18 + signal * 0.14) * layerFade;
+      intensity *= 0.82 + 0.18 * sin(along * aspect * 8.0 + layerPhase);
 
-    // A handful of analytic flow paths adds visible smoke ribbons without a
-    // texture lookup or another render pass. Reusing the two fog fields keeps
-    // neighboring ribbons coherent instead of looking like separate halos.
-    for (int veil = 0; veil < 4; veil++) {
-      float veilValue = float(veil);
-      float veilSide = mod(veilValue, 2.0) * 2.0 - 1.0;
-      float veilLane = floor(veilValue * 0.5);
-      float veilPath = veilSide * (0.16 + veilLane * 0.21) * layoutScale
-        + sin(point.y * (4.1 + veilLane * 0.9) + veilValue * 1.7 + motion * 0.055)
-          * (0.075 + veilLane * 0.026)
-        + sin(point.y * 10.3 - veilValue * 2.1 - motion * 0.038) * 0.022;
-      float veilDistance = abs(point.x - veilPath);
-      float veilRidge = exp(-veilDistance * (13.0 + veilLane * 2.0));
-      float veilFilament = exp(-veilDistance * (48.0 + veilLane * 8.0));
-      float veilNoise = clamp(fogLarge * 0.52 + fogFine * 0.32 + fogFilaments * 0.46, 0.0, 1.0);
-      float veilIntensity = (
-        veilRidge * (0.055 + veilNoise * 0.13)
-          + veilFilament * (0.035 + fogFilaments * 0.12)
-      )
-        * mix(1.0, 0.72, uReducedMotion)
-        * verticalMask;
-      vec3 veilColor = helixColor(spatialColorProgress(veilPath, helixProgress, layoutScale));
-      accumulated += veilColor * veilIntensity;
-      accumulatedAlpha += veilIntensity * 0.36;
+      float curtainProgress = clamp(ridgeDistance / reach, 0.0, 1.0);
+      float palettePosition = paletteX + (foldNoise - 0.5) * 0.055 + depth * 0.018;
+      vec3 ridgeColor = auroraColor(palettePosition - 0.025);
+      vec3 tailColor = auroraColor(palettePosition + 0.11 + broadNoise * 0.035);
+      vec3 color = mix(ridgeColor, tailColor, smoothstep(0.08, 0.94, curtainProgress) * 0.62);
+      float whiteCore = ridgeCore * 0.045 + hairFilaments * signal * 0.009;
+      color = mix(color, vec3(0.88, 0.98, 1.0), whiteCore);
+      color *= mix(1.04, 0.58, smoothstep(0.18, 1.0, curtainProgress));
+      accumulated += color * intensity * 1.22;
+      accumulatedAlpha += intensity * 0.7;
     }
 
-    for (int layer = 0; layer < HELIX_LAYER_COUNT; layer++) {
-      float layerValue = float(layer);
-      float centerWeight = 1.0 - abs(layerValue - 1.0);
-      float baseCenter = (layerValue - 1.0) * 0.47 * layoutScale;
-      float layerReach = mix(0.41, 0.48, centerWeight) * layoutScale + 0.02;
-      if (abs(point.x - baseCenter) > layerReach) continue;
-      float axisSway = sin(helixProgress * TAU * 0.82 + motion * 0.075 + layerValue * 0.24) * 0.026
-        + sin(helixProgress * TAU * 1.73 - motion * 0.046 + layerValue) * 0.009;
-      float rowAxisSway = sin(rowProgress * TAU * 0.82 + motion * 0.075 + layerValue * 0.24) * 0.026
-        + sin(rowProgress * TAU * 1.73 - motion * 0.046 + layerValue) * 0.009;
-      float center = baseCenter + axisSway;
-      float rowCenter = baseCenter + rowAxisSway;
-      float radius = mix(0.12, 0.172, centerWeight) * layoutScale;
-      float opacity = mix(0.5, 1.0, centerWeight);
-      float turns = mix(2.72, 3.18, centerWeight);
-      float layerPhase = (layerValue - 1.0) * 1.16;
-      float phase = helixProgress * TAU * turns - motion * mix(0.3, 0.48, centerWeight) + layerPhase;
-      float rowPhase = rowProgress * TAU * turns - motion * mix(0.3, 0.48, centerWeight) + layerPhase;
-      float breathing = 0.95 + sin(helixProgress * PI * 2.0 + motion * 0.18 + layerPhase) * 0.05;
-      float strandOffset = sin(phase) * radius * breathing;
-      float rowOffset = sin(rowPhase) * radius
-        * (0.95 + sin(rowProgress * PI * 2.0 + motion * 0.18 + layerPhase) * 0.05);
-      float firstX = center + strandOffset;
-      float secondX = center - strandOffset;
-      float rowFirstX = rowCenter + rowOffset;
-      float rowSecondX = rowCenter - rowOffset;
-      float firstDistance = abs(point.x - firstX);
-      float secondDistance = abs(point.x - secondX);
-      float strandDistance = min(firstDistance, secondDistance);
-      float firstDepth = 0.5 + 0.5 * cos(phase);
-      float secondDepth = 1.0 - firstDepth;
+    // Slightly bowed, regularly spaced folds tie the two curtains together.
+    float link = along * 31.0 + uHistoryPhase
+      + (localX - center) * cos(phase) * 0.78;
+    float linkDistance = abs(fract(link + 0.5) - 0.5);
+    float linkLight = exp(-linkDistance * 13.0) + exp(-linkDistance * 4.5) * 0.3;
+    float linkIntensity = bridge * span * linkLight * (0.12 + history.x * 0.33 + min(0.62, history.y * 3.0) * movement);
+    accumulated += auroraColor(paletteX) * linkIntensity;
+    accumulatedAlpha += linkIntensity * 0.7;
 
-      if (layer == 1) {
-        centralCenter = center;
-        centralRadius = radius;
-      }
+    // Integrate the broad light around both curtains analytically, in the
+    // same pass as the fine strands. Keep a soft pool of light at crossings.
+    float glowX = (localX - center) / (0.26 + 0.15 * reactiveEnergy);
+    float glow = exp(-glowX * glowX) * (0.1 + reactiveEnergy * 0.10)
+      * (0.64 + broadNoise * 0.72);
+    accumulated += auroraColor(paletteX + 0.04) * glow;
+    accumulatedAlpha += glow * 0.76;
 
-      // Wide flowing sheets follow both strands; narrow folded filaments give
-      // them the gauzy, smoke-like depth of the reference artwork.
-      float localFog = clamp(
-        fogLarge * 0.68
-          + fogFine * 0.24
-          + sin(point.y * 17.0 + layerPhase + motion * 0.07) * 0.08,
-        0.0,
-        1.0
-      );
-      float sideFade = 1.0 - smoothstep(radius * 1.08, radius * 2.7 + 0.12, abs(point.x - center));
-      float strandMist = exp(-strandDistance * mix(10.0, 13.0, centerWeight));
-      float interiorMist = exp(-abs(point.x - center) / max(0.04, radius * 1.36)) * sideFade;
-      float ribbonFold = pow(
-        clamp(1.0 - abs(sin((point.x - center) * 13.0 + phase * 0.38 + localFog * 2.4)), 0.0, 1.0),
-        5.0
-      );
-      float firstSheet = exp(-firstDistance * mix(17.0, 22.0, centerWeight))
-        * (0.28 + firstDepth * 0.72);
-      float secondSheet = exp(-secondDistance * mix(17.0, 22.0, centerWeight))
-        * (0.28 + secondDepth * 0.72);
-      float mist = (
-        strandMist * (0.34 + localFog * 0.86 + ribbonFold * 0.52)
-          + interiorMist * (0.2 + fogFilaments * 0.38)
-      )
-        * (0.15 + uActivity * 0.18 + historyActivity * 0.13)
-        * opacity
-        * mix(1.0, 0.7, uReducedMotion);
+    // Invert the path from each rising rung to the two expanding wavefronts.
+    float travel = age * 0.73;
+    float left = wavefront(row, 0.5 + (localX - center + travel) / (2.0 * radius));
+    float right = wavefront(row, 0.5 + (localX - center - travel) / (2.0 * radius));
+    float wave = (left + right) * (0.12 + 0.9 * exp(-linkDistance * 9.0))
+      * (1.0 - age * 0.86) * movement;
+    vec3 waveColor = auroraColor(0.5 + (localX - center) * 0.62);
+    accumulated += waveColor * wave;
+    accumulatedAlpha += wave * 0.7;
 
-      float firstColorProgress = clamp(
-        0.5 + (firstX - center) / max(0.04, radius * 2.16) + (helixProgress - 0.5) * 0.035,
-        0.0,
-        1.0
-      );
-      float secondColorProgress = clamp(
-        0.5 + (secondX - center) / max(0.04, radius * 2.16) + (helixProgress - 0.5) * 0.035,
-        0.0,
-        1.0
-      );
-      vec3 firstColor = helixColor(firstColorProgress);
-      vec3 secondColor = helixColor(secondColorProgress);
-      vec3 mistColor = mix(firstColor, secondColor, 0.46 + 0.28 * sin(phase));
-      accumulated += mistColor * mist;
-      float sheetIntensity = (0.035 + localFog * 0.09 + fogFilaments * 0.055)
-        * opacity
-        * mix(1.0, 0.72, uReducedMotion);
-      accumulated += firstColor * firstSheet * sheetIntensity;
-      accumulated += secondColor * secondSheet * sheetIntensity;
-      accumulatedAlpha += mist * 0.3;
-      accumulatedAlpha += (firstSheet + secondSheet) * sheetIntensity * 0.22;
-
-      // Each backbone is a bundle of independently wandering hairs rather than
-      // one wide neon rail. Stable seeds keep the hairs continuous while two
-      // motion scales produce the slow drift and fine aurora flutter.
-      float firstHairBundle = 0.0;
-      float secondHairBundle = 0.0;
-      for (int filament = 0; filament < STRAND_FILAMENT_COUNT; filament++) {
-        float filamentValue = float(filament);
-        float filamentSeed = hash11(layerValue * 31.7 + filamentValue * 9.13 + 4.6);
-        float lane = (filamentValue - 2.5) / 2.5;
-        float filamentBandProgress = clamp(
-          (filamentValue + layerValue * 1.7) / 9.4,
-          0.0,
-          1.0
-        );
-        float filamentEnergy = historyFrequencyEnergy(historyIndex, filamentBandProgress);
-        float filamentRise = clamp(
-          historyFrequencyRise(historyIndex, filamentBandProgress) * 7.2,
-          0.0,
-          1.0
-        );
-        float laneSpread = lane * mix(0.008, 0.013, centerWeight)
-          * mix(0.78, 1.18, filamentSeed);
-        float longWander = sin(
-          helixProgress * TAU * mix(1.45, 2.8, filamentSeed)
-            + layerPhase
-            + filamentSeed * 17.0
-            + motion * mix(0.052, 0.11, filamentSeed)
-        ) * mix(0.0018, 0.0046, filamentSeed)
-          * (0.82 + filamentEnergy * 0.42 + filamentRise * 0.55);
-        float fineFlutter = sin(
-          helixProgress * TAU * mix(7.0, 13.0, filamentSeed)
-            - motion * mix(0.12, 0.27, filamentSeed)
-            + filamentSeed * 43.0
-        ) * mix(0.00045, 0.00145, filamentSeed)
-          * mix(1.0, 0.28, uReducedMotion);
-        float firstHairX = firstX + laneSpread + longWander + fineFlutter;
-        float secondHairX = secondX - laneSpread
-          + longWander * (filamentSeed * 0.42 - 0.2)
-          - fineFlutter;
-        float hairWidth = mix(690.0, 1040.0, filamentSeed)
-          / (1.0 + pixelSize * 68.0);
-        float hairWeight = mix(0.48, 0.84, filamentSeed)
-          * (0.62 + filamentEnergy * 0.52 + filamentRise * 0.62);
-        firstHairBundle += exp(-abs(point.x - firstHairX) * hairWidth) * hairWeight;
-        secondHairBundle += exp(-abs(point.x - secondHairX) * hairWidth) * hairWeight;
-      }
-      firstHairBundle *= 0.76 * (0.3 + firstDepth * 0.7);
-      secondHairBundle *= 0.76 * (0.3 + secondDepth * 0.7);
-      float firstGlow = exp(-firstDistance * mix(36.0, 51.0, centerWeight)) * (0.25 + firstDepth * 0.75);
-      float secondGlow = exp(-secondDistance * mix(36.0, 51.0, centerWeight)) * (0.25 + secondDepth * 0.75);
-      float strandIntensity = (0.27 + uActivity * 0.43 + historyActivity * 0.31)
-        * opacity
-        * (0.78 + localFog * 0.22)
-        * mix(1.0, 0.9, centerWeight);
-      accumulated += firstColor * (firstHairBundle + firstGlow * 0.12) * strandIntensity;
-      accumulated += secondColor * (secondHairBundle + secondGlow * 0.12) * strandIntensity;
-      accumulatedAlpha += (firstHairBundle + secondHairBundle + (firstGlow + secondGlow) * 0.045)
-        * strandIntensity * 0.42;
-
-      float minimumX = min(rowFirstX, rowSecondX);
-      float maximumX = max(rowFirstX, rowSecondX);
-      float strandSpan = max(0.008, maximumX - minimumX);
-      float withinRung = smoothstep(-pixelSize * 2.0, pixelSize * 1.5, point.x - minimumX)
-        * smoothstep(-pixelSize * 2.0, pixelSize * 1.5, maximumX - point.x);
-      float rungProgress = clamp((point.x - minimumX) / strandSpan, 0.0, 1.0);
-      float bandEnergy = historyFrequencyEnergy(historyIndex, rungProgress);
-      float bandRise = layer == 1
-        ? clamp(historyFrequencyRise(historyIndex, rungProgress) * 5.2, 0.0, 1.0)
-        : 0.0;
-      float rungHairBundle = 0.0;
-      for (int filament = 0; filament < RUNG_FILAMENT_COUNT; filament++) {
-        float filamentValue = float(filament);
-        float rungFilamentSeed = hash11(rowNumber * 13.7 + layerValue * 7.1 + filamentValue * 19.3);
-        float rungLane = filamentValue - 1.0;
-        float rungFlutter = sin(
-          rungProgress * TAU * mix(2.2, 5.4, rungFilamentSeed)
-            + rowNumber * 0.37
-            + motion * mix(0.06, 0.18, rungFilamentSeed)
-        ) * mix(0.00035, 0.0011, rungFilamentSeed)
-          * mix(1.0, 0.3, uReducedMotion);
-        float rungOffsetY = rungLane * pixelSize * mix(0.7, 1.25, rungFilamentSeed) + rungFlutter;
-        float rungWidth = mix(520.0, 760.0, rungFilamentSeed)
-          / (1.0 + pixelSize * 42.0);
-        rungHairBundle += exp(-abs(rowDelta - rungOffsetY) * rungWidth)
-          * mix(0.5, 0.84, rungFilamentSeed);
-      }
-      float rungLine = rungHairBundle * withinRung;
-      float rungGlow = exp(-rowDistance * mix(82.0, 146.0, centerWeight)) * withinRung;
-      float rungSeed = hash11(rowNumber * 9.73 + layerValue * 17.4);
-      float rungVariation = mix(0.34, 1.0, smoothstep(0.28, 0.78, rungSeed + bandEnergy * 0.24));
-      float rungIntensity = rungLine
-        * (0.13 + bandEnergy * 0.94 + historyActivity * 0.32)
-        * opacity
-        * rungVariation
-        * mix(1.0, 0.66, uReducedMotion);
-      vec3 rungColor = helixColor(clamp(rungProgress + (rowProgress - 0.5) * 0.035, 0.0, 1.0));
-      accumulated += rungColor * (rungIntensity + rungGlow * rungIntensity * 0.1);
-      accumulatedAlpha += rungIntensity * 0.46;
-
-      if (layer == 1) {
-        // Every history row represents one moment in time. A positive change
-        // in its frequency band starts between the DNA pair, travels upward
-        // with the history, and expands sideways as a thin, gauzy wavefront.
-        // New history enters at the bottom and rises toward the top.
-        float eventAge = rowProgress;
-        float distanceFromPair = abs(point.x - rowCenter);
-        float waveRadius = 0.018 + eventAge * (0.25 + historyActivity * 0.08);
-        float waveRowEnvelope = exp(-rowDistance * 260.0);
-        float waveRowHalo = exp(-rowDistance * 42.0);
-        // Invert the wave travel: for this fragment, find the two positions
-        // inside the rung that could have emitted it to the left or right.
-        // Their fixed 0..1 positions map directly to the eight frequency bands,
-        // so a mid-band onset keeps its own origin after leaving the DNA pair.
-        float leftSourceProgress = (point.x + waveRadius - minimumX) / strandSpan;
-        float rightSourceProgress = (point.x - waveRadius - minimumX) / strandSpan;
-        float leftSourceGate = smoothstep(-0.025, 0.015, leftSourceProgress)
-          * (1.0 - smoothstep(0.985, 1.025, leftSourceProgress));
-        float rightSourceGate = smoothstep(-0.025, 0.015, rightSourceProgress)
-          * (1.0 - smoothstep(0.985, 1.025, rightSourceProgress));
-        leftSourceProgress = clamp(leftSourceProgress, 0.0, 1.0);
-        rightSourceProgress = clamp(rightSourceProgress, 0.0, 1.0);
-        float leftSourceRise = pow(clamp(
-          historyFrequencyRise(historyIndex, leftSourceProgress) * 10.4,
-          0.0,
-          1.0
-        ), 0.72) * leftSourceGate;
-        float rightSourceRise = pow(clamp(
-          historyFrequencyRise(historyIndex, rightSourceProgress) * 10.4,
-          0.0,
-          1.0
-        ), 0.72) * rightSourceGate;
-        float leftBandCell = abs(fract(leftSourceProgress * 7.0 + 0.5) - 0.5);
-        float rightBandCell = abs(fract(rightSourceProgress * 7.0 + 0.5) - 0.5);
-        float leftWaveProfile = exp(-leftBandCell * leftBandCell * 174.0)
-          + exp(-leftBandCell * leftBandCell * 4.2) * 0.3;
-        float rightWaveProfile = exp(-rightBandCell * rightBandCell * 174.0)
-          + exp(-rightBandCell * rightBandCell * 4.2) * 0.3;
-        float waveTrail = exp(-distanceFromPair * 4.4)
-          * (1.0 - smoothstep(waveRadius * 0.78, waveRadius * 1.08, distanceFromPair));
-        float waveFilament = 0.48 + fogFilaments * 0.42
-          + 0.1 * sin(point.x * 62.0 - motion * 0.34 + rowProgress * 23.0);
-        float waveBase = (0.38 + historyActivity * 0.78)
-          * (waveRowEnvelope + waveRowHalo * 0.16)
-          * waveFilament
-          * mix(1.0, 0.22, uReducedMotion);
-        float leftWaveIntensity = leftSourceRise * leftWaveProfile * waveBase;
-        float rightWaveIntensity = rightSourceRise * rightWaveProfile * waveBase;
-        float trailDriver = clamp(
-          historyActivityRise * 2.2
-            + max(leftSourceRise, rightSourceRise) * 0.3,
-          0.0,
-          1.0
-        );
-        float trailIntensity = waveTrail
-          * trailDriver
-          * (waveRowEnvelope * 0.38 + waveRowHalo * 0.15)
-          * (0.38 + historyActivity * 0.4)
-          * mix(1.0, 0.22, uReducedMotion);
-        accumulated += helixColor(clamp(leftSourceProgress * 0.94 + 0.03, 0.0, 1.0))
-          * leftWaveIntensity;
-        accumulated += helixColor(clamp(rightSourceProgress * 0.94 + 0.03, 0.0, 1.0))
-          * rightWaveIntensity;
-        accumulated += helixColor(spatialColorProgress(point.x, rowProgress, layoutScale)) * trailIntensity;
-        float waveIntensity = leftWaveIntensity + rightWaveIntensity + trailIntensity;
-        accumulatedAlpha += waveIntensity * 0.38;
-
-        // The closest rung endpoint emits a small seeded fan. Frequency history
-        // rises now control its reach, so each band has its own brief sparkle.
-        float useSecondNode = step(abs(point.x - rowSecondX), abs(point.x - rowFirstX));
-        float nodeX = mix(rowFirstX, rowSecondX, useSecondNode);
-        vec2 rayPoint = point - vec2(nodeX, mix(bottom, top, rowProgress));
-        float radialDistance = length(rayPoint);
-        float burstSeed = hash11(rowNumber * 17.31 + useSecondNode * 11.7 + 8.7);
-        float burstEnergy = historyActivity * 0.22
-          + bandEnergy * 0.18
-          + bandRise * 0.92
-          + historyActivityRise * 2.2
-          + uTransient * 0.22;
-        float rayReach = 0.065 + burstEnergy * 0.155;
-        float rayEnvelope = exp(-radialDistance / max(0.012, rayReach))
-          * (1.0 - smoothstep(rayReach * 0.8, rayReach * 1.7, radialDistance));
-        float rayFan = 0.0;
-        float rayLimit = 0.24 + clamp(burstEnergy, 0.0, 1.0) * 0.12;
-        if (radialDistance < rayLimit) {
-          for (int ray = 0; ray < 4; ray++) {
-            float rayValue = float(ray);
-            float rayAngle = (hash11(burstSeed * 31.7 + rayValue * 9.13) - 0.5) * 2.05
-              + step(0.5, useSecondNode) * PI;
-            vec2 direction = vec2(cos(rayAngle), sin(rayAngle));
-            float forward = dot(rayPoint, direction);
-            float lineDistance = abs(rayPoint.x * direction.y - rayPoint.y * direction.x);
-            float line = exp(-lineDistance * (250.0 + rayValue * 34.0))
-              * smoothstep(-0.004, 0.012, forward);
-            rayFan += line * (0.58 + hash11(rayValue * 5.4 + burstSeed) * 0.42);
-          }
-        }
-        float rayGate = smoothstep(0.56, 0.8, burstSeed + burstEnergy * 0.38);
-        float rayIntensity = rayFan * rayEnvelope * rayGate
-          * (0.12 + burstEnergy * 0.68)
-          * mix(1.0, 0.3, uReducedMotion);
-        float nodeCore = exp(-radialDistance * 245.0);
-        float nodeGlow = exp(-radialDistance * 47.0);
-        float nodeIntensity = (nodeCore + nodeGlow * 0.2)
-          * (0.14 + bandEnergy * 0.82 + historyActivity * 0.24);
-        vec3 burstColor = helixColor(mix(0.04, 0.96, useSecondNode));
-        accumulated += burstColor * (rayIntensity + nodeIntensity);
-        accumulatedAlpha += rayIntensity * 0.3 + nodeIntensity * 0.42;
-      }
+    // The attack travels with its own clock, while its trail stays attached
+    // to the outside of the turning helix. Only nearby launch rows can reach here.
+    if (uAttackActive && across > separation - 0.012) {
+      int nearestBand = int(clamp(floor((0.86 - along) / 0.101 + 0.5), 0.0, 7.0));
+      float side = sign(localX - center);
+      float outward = across - separation;
+      float burst = attackLight(nearestBand, along, outward, side);
+      if (nearestBand > 0) burst += attackLight(nearestBand - 1, along, outward, side);
+      if (nearestBand > 1) burst += attackLight(nearestBand - 2, along, outward, side);
+      accumulated += auroraColor(paletteX + side * 0.036) * burst;
+      accumulatedAlpha += burst * 0.72;
     }
 
-    // One procedural particle grid is reused for all eight bands. Each cell is
-    // assigned a stable band, then advected away from the central DNA only as
-    // that band's positive history delta passes its vertical position.
-    float particleDrift = motion * mix(0.3, 0.07, uReducedMotion);
-    float outwardDirection = point.x < centralCenter ? -1.0 : 1.0;
-    vec2 particleSpace = vec2(
-      (point.x - centralCenter - outwardDirection * particleDrift * 0.026) * 42.0,
-      (point.y - particleDrift * 0.013) * 48.0
-    );
-    vec2 particleCell = floor(particleSpace);
-    vec2 particleLocal = fract(particleSpace) - 0.5;
-    float particleSeed = hash21(particleCell + vec2(13.7, 4.1));
-    vec2 particleOffset = vec2(
-      hash21(particleCell + vec2(2.3, 19.1)),
-      hash21(particleCell + vec2(31.7, 7.9))
-    ) - 0.5;
-    particleLocal -= particleOffset * 0.66;
-    float particleBandProgress = hash11(particleSeed * 37.1 + 4.7);
-    float particleBandEnergy = historyFrequencyEnergy(historyIndex, particleBandProgress);
-    float particleBandRise = clamp(
-      historyFrequencyRise(historyIndex, particleBandProgress) * 5.8,
-      0.0,
-      1.0
-    );
-    float particleEvent = clamp(
-      particleBandRise + historyActivityRise * 2.4,
-      0.0,
-      1.0
-    );
-    float particlePresence = step(
-      0.77 - uActivity * 0.04 - particleEvent * 0.11,
-      particleSeed
-    );
-    float particlePoint = exp(-dot(particleLocal, particleLocal) * 39.0);
-    float particleStreak = exp(-abs(particleLocal.y) * 57.0)
-      * exp(-abs(particleLocal.x) * 6.2)
-      * smoothstep(
-        0.9,
-        0.998,
-        particleSeed + particleEvent * 0.1 + uTransient * 0.035
-      );
-    float particleAge = rowProgress;
-    float particleSourceX = centralCenter
-      + (particleBandProgress - 0.5) * centralRadius * 1.82;
-    float particleDistance = abs(point.x - particleSourceX);
-    float particleFlowRadius = 0.018 + particleAge * 0.4;
-    float particleFlowFront = exp(-abs(particleDistance - particleFlowRadius) * 7.4);
-    float particleFlowTrail = exp(-particleDistance * 2.7)
-      * (1.0 - smoothstep(particleFlowRadius * 0.8, particleFlowRadius * 1.55 + 0.08, particleDistance));
-    float particleEnvelope = (particleFlowFront * (0.44 + particleEvent * 0.72)
-        + particleFlowTrail * (0.28 + particleBandEnergy * 0.38))
-      * (0.34 + fogLarge * 0.38 + verticalMask * 0.28)
-      * (1.0 - smoothstep(0.66, 1.05, particleDistance));
-    float twinkle = 0.72 + 0.28 * sin(motion * (1.5 + particleSeed * 2.7) + particleSeed * 31.0);
-    float particleIntensity = (particlePoint + particleStreak * (
-        0.24 + particleEvent * 0.44 + uTransient * 0.25
-      ))
-      * particlePresence
-      * particleEnvelope
-      * twinkle
-      * (0.34
-        + uActivity * 0.24
-        + particleBandEnergy * 0.38
-        + particleEvent * 0.96
-        + currentTreble * 0.08
-        + uTransient * 0.12)
-      * mix(1.0, 0.34, uReducedMotion);
-    accumulated += helixColor(clamp(particleBandProgress * 0.94 + 0.03, 0.0, 1.0)) * particleIntensity;
-    accumulatedAlpha += particleIntensity * 0.54;
+    // Stable particle cells drift up and out, lighting up on treble attacks.
+    vec2 grid = vec2((abs(localX) - motion * 0.17) * width * aspect, along + motion * 0.053) * 38.0;
+    vec2 cell = floor(grid);
+    cell.x += step(0.0, localX) * 53.0;
+    float seed = hash21(cell);
+    vec2 jitter = vec2(hash21(cell + 13.7), hash21(cell + 4.2)) - 0.5;
+    vec2 delta = fract(grid) - 0.5 - jitter * 0.7;
+    float sparkle = exp(-dot(delta, delta) * 56.0)
+      + exp(-abs(delta.y) * 60.0 - abs(delta.x) * 7.0) * uTransient;
+    vec2 high = bandHistory(row, 0.62 + hash21(cell + 7.1) * 0.38);
+    float particles = sparkle * smoothstep(0.6, 0.92, seed)
+      * (0.18 + high.x * 0.45 + high.y * 2.6 + uTransient * 0.58)
+      * (1.0 - smoothstep(0.26, 1.0, across)) * movement;
+    accumulated += waveColor * particles;
+    accumulatedAlpha += particles * 0.76;
 
-    float atmosphere = exp(-abs(point.x) * 2.1)
-      * verticalMask
-      * (0.018 + fogLarge * 0.03 + fogFilaments * 0.026)
-      * (0.46 + bassEnergy * 0.26 + uActivity * 0.28);
-    accumulated += helixColor(sharedColorProgress) * atmosphere;
-    accumulatedAlpha += atmosphere * 0.22;
-
-    accumulated *= verticalMask;
-    accumulated = vec3(1.0) - exp(-accumulated * 1.78);
-    float luminance = dot(accumulated, vec3(0.2126, 0.7152, 0.0722));
-    accumulated = mix(vec3(luminance), accumulated, 1.18);
+    float fade = edge * (1.0 - smoothstep(0.80, 1.18, along));
+    // Leave headroom around the backbone even when all eight bands peak.
+    float relief = exp(-abs(across - separation) * 31.0);
+    float curtainGain = (1.0 - 0.32 * relief) * (1.0 - 0.16 * uActivity);
+    accumulated = vec3(1.0) - exp(-accumulated * (1.65 * fade * curtainGain));
+    // The full-screen pass writes directly to the canvas, without Aurora's OutputPass.
+    accumulated = sqrt(accumulated);
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    // Expose the fine curtain and the luminous backbone separately so
+    // sustained loud passages still show the full outline at each crossing.
+    float core = 1.0 - exp(-strandLight * fade * 3.0);
+    accumulated = mix(accumulated, mix(auroraColor(paletteX), vec3(1.0), 0.59), core * 0.97);
+    float luminance = dot(accumulated, luma);
+    accumulated = mix(vec3(luminance), accumulated, 1.28);
     float peak = max(max(accumulated.r, accumulated.g), accumulated.b);
-    float floorChannel = min(min(accumulated.r, accumulated.g), accumulated.b);
-    float neutrality = smoothstep(0.58, 0.94, floorChannel / max(0.0001, peak));
-    float highlightLimit = mix(MAX_OUTPUT_CHANNEL, 0.78, neutrality);
-    float highlightCompression = smoothstep(highlightLimit * 0.82, highlightLimit, peak);
-    float peakScale = min(peak, highlightLimit) / max(0.0001, peak);
-    accumulated *= mix(1.0, peakScale, highlightCompression);
-    float alpha = clamp(
-      accumulatedAlpha * verticalMask + max(max(accumulated.r, accumulated.g), accumulated.b) * 0.52,
-      0.0,
-      MAX_OUTPUT_ALPHA
-    );
+    // Roll off bright crossings uniformly across RGB to preserve their hue.
+    float highlightCompression = smoothstep(0.68, 0.96, luminance);
+    float limit = mix(MAX_OUTPUT_CHANNEL, 0.79, highlightCompression);
+    limit = min(limit, 0.77 + 0.11 * core);
+    accumulated *= min(1.0, limit / max(0.001, peak));
+    float veilAlpha = accumulatedAlpha * fade * 0.43 + peak * 0.35;
+    float alpha = min(MAX_OUTPUT_ALPHA, min(0.70, veilAlpha) * curtainGain + core * 0.80);
     gl_FragColor = vec4(clamp(accumulated, 0.0, MAX_OUTPUT_CHANNEL), alpha);
   }
 `;
@@ -656,15 +374,6 @@ const fragmentShader = `
 function paletteColor(palette: HelixPalette, index: number): HelixColor {
   if (palette.length === 0) return fallbackHelixColor;
   return palette[Math.max(0, Math.min(palette.length - 1, index))] ?? fallbackHelixColor;
-}
-
-function averageBand(values: Uint8Array, startProgress: number, endProgress: number) {
-  if (values.length === 0) return 0;
-  const start = Math.min(values.length - 1, Math.floor(values.length * startProgress));
-  const end = Math.max(start + 1, Math.min(values.length, Math.floor(values.length * endProgress)));
-  let total = 0;
-  for (let index = start; index < end; index += 1) total += values[index] ?? 0;
-  return total / Math.max(1, end - start) / 255;
 }
 
 function normalizeAudioBand(value: number) {
@@ -697,8 +406,8 @@ export class FrequencyHelixWebGLVisualizer {
   private readonly bandUniform = new Float32Array(bandCount);
   private readonly rawBandScratch = new Float32Array(bandCount);
   private readonly previousRawBands = new Float32Array(bandCount);
+  private readonly attacks = new HelixAttacks();
   private readonly historyUniform = new Float32Array(historyFrameCount * bandCount);
-  private readonly historyActivityUniform = new Float32Array(historyFrameCount);
   private readonly paletteChannels = new Float64Array(shaderColorCount * 3);
   private readonly resizeObserver: ResizeObserver;
   private canvasWidth: number;
@@ -710,10 +419,8 @@ export class FrequencyHelixWebGLVisualizer {
   private lastFrameTime = Number.NaN;
   private lastCapturedAt = Number.NEGATIVE_INFINITY;
   private nextRenderAt = Number.NEGATIVE_INFINITY;
-  private hasAudioFrame = false;
   private hasHistory = false;
   private hasPalette = false;
-  private wasActive = false;
   private sizeChanged = false;
   private historyNeedsUpload = true;
   private bandsNeedUpload = true;
@@ -750,22 +457,24 @@ export class FrequencyHelixWebGLVisualizer {
     this.camera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
     this.geometry = new PlaneGeometry(2, 2);
     this.material = new ShaderMaterial({
-      blending: NormalBlending,
       depthTest: false,
       depthWrite: false,
       fragmentShader,
       toneMapped: false,
-      transparent: true,
+      // A single full-screen quad writes straight alpha for the WebView.
+      transparent: false,
       uniforms: {
         uActivity: { value: 0 },
+        uAttackActive: { value: false },
+        uHistoryPhase: { value: 0 },
+        uTransient: { value: 0 },
         uBands: { value: this.bandUniform },
+        uAttacks: { value: this.attacks.samples },
         uColors: { value: Array.from({ length: shaderColorCount }, () => new Color()) },
         uHistory: { value: this.historyUniform },
-        uHistoryActivity: { value: this.historyActivityUniform },
         uReducedMotion: { value: 0 },
         uResolution: { value: new Vector2(targetWidth, targetHeight) },
         uTime: { value: 0 },
-        uTransient: { value: 0 },
       },
       vertexShader,
     });
@@ -802,23 +511,21 @@ export class FrequencyHelixWebGLVisualizer {
     for (let band = 0; band < bandCount; band += 1) {
       this.rawBandScratch[band] = audioBands
         ? sampleProvidedBand(audioBands, band / (bandCount - 1))
-        : averageBand(audioFrequencyData, bandEdges[band] ?? 0, bandEdges[band + 1] ?? 1);
+        : readHelixBand(audioFrequencyData, band);
     }
   }
 
   private resetAudio() {
-    if (!this.wasActive && !this.hasHistory && !this.hasAudioFrame) return;
+    if (!this.hasHistory) return;
     this.bandUniform.fill(0);
     this.rawBandScratch.fill(0);
-    this.previousRawBands.fill(0);
     this.historyUniform.fill(0);
-    this.historyActivityUniform.fill(0);
     this.activity = 0;
     this.transient = 0;
-    this.hasAudioFrame = false;
+    this.attacks.reset();
     this.hasHistory = false;
-    this.wasActive = false;
     this.lastCapturedAt = Number.NEGATIVE_INFINITY;
+    this.nextRenderAt = Number.NEGATIVE_INFINITY;
     this.bandsNeedUpload = true;
     this.historyNeedsUpload = true;
   }
@@ -836,12 +543,12 @@ export class FrequencyHelixWebGLVisualizer {
     }
 
     this.captureRawBands(audioFrequencyData, audioBands);
+    this.attacks.update(this.rawBandScratch, time, !reducedMotion);
     let energySquares = 0;
     let positiveDelta = 0;
     for (let band = 0; band < bandCount; band += 1) {
       const rawEnergy = this.rawBandScratch[band] ?? 0;
-      const previousEnergy = this.previousRawBands[band] ?? 0;
-      if (this.hasAudioFrame) positiveDelta += Math.max(0, rawEnergy - previousEnergy);
+      if (this.hasHistory) positiveDelta += Math.max(0, rawEnergy - this.previousRawBands[band]!);
       this.previousRawBands[band] = rawEnergy;
       const current = this.bandUniform[band] ?? 0;
       const next = smoothValue(current, rawEnergy, 0.46, 0.14);
@@ -851,22 +558,17 @@ export class FrequencyHelixWebGLVisualizer {
     }
 
     const targetActivity = Math.min(1, Math.sqrt(energySquares / bandCount) * 1.32);
-    const targetTransient = Math.min(1, (positiveDelta / bandCount) * 6.8);
     this.activity = smoothValue(this.activity, targetActivity, 0.32, 0.085);
-    this.transient = smoothValue(this.transient, targetTransient, 0.56, 0.075);
-    this.hasAudioFrame = true;
-    this.wasActive = true;
+    this.transient = smoothValue(this.transient, Math.min(1, positiveDelta * 6.8 / bandCount), 0.56, 0.075);
 
     const interval = captureIntervalMs * (reducedMotion ? 1.8 : 1);
     if (this.hasHistory && time - this.lastCapturedAt < interval) return;
     if (this.hasHistory) {
       this.historyUniform.copyWithin(0, bandCount);
-      this.historyActivityUniform.copyWithin(0, 1);
       const newestFrameOffset = (historyFrameCount - 1) * bandCount;
       for (let band = 0; band < bandCount; band += 1) {
         this.historyUniform[newestFrameOffset + band] = this.rawBandScratch[band] ?? 0;
       }
-      this.historyActivityUniform[historyFrameCount - 1] = targetActivity;
     } else {
       for (let frame = 0; frame < historyFrameCount; frame += 1) {
         const frameOffset = frame * bandCount;
@@ -874,10 +576,12 @@ export class FrequencyHelixWebGLVisualizer {
           this.historyUniform[frameOffset + band] = this.rawBandScratch[band] ?? 0;
         }
       }
-      this.historyActivityUniform.fill(targetActivity);
       this.hasHistory = true;
     }
-    this.lastCapturedAt = time;
+    // Keep fractional progress across display frames to prevent the rising
+    // history from stuttering when 58 ms is not a multiple of the RAF period.
+    const elapsed = time - this.lastCapturedAt;
+    this.lastCapturedAt = elapsed < interval * 2 ? this.lastCapturedAt + interval : time;
     this.historyNeedsUpload = true;
   }
 
@@ -937,26 +641,28 @@ export class FrequencyHelixWebGLVisualizer {
     this.updatePalette(palette);
     this.updateVisualTime(time, reducedMotion, isActive, Math.max(0, Math.min(2, motionScale)));
 
+    const interval = captureIntervalMs * (reducedMotion ? 1.8 : 1);
+    this.material.uniforms.uHistoryPhase!.value = this.hasHistory
+      ? Math.min(1, Math.max(0, (time - this.lastCapturedAt) / interval)) : 0;
+    this.material.uniforms.uTransient!.value = this.transient;
     this.material.uniforms.uActivity!.value = this.activity;
+    this.material.uniforms.uAttackActive!.value = this.attacks.active;
     this.material.uniforms.uReducedMotion!.value = reducedMotion ? 1 : 0;
     this.material.uniforms.uTime!.value = this.visualTime;
-    this.material.uniforms.uTransient!.value = reducedMotion ? this.transient * 0.28 : this.transient;
 
     const renderInterval = !isActive
       ? idleRenderIntervalMs
       : reducedMotion
         ? reducedMotionRenderIntervalMs
         : activeRenderIntervalMs;
-    if (time < this.nextRenderAt) return;
+    if (time < this.nextRenderAt && !this.paletteNeedsUpload) return;
     this.nextRenderAt = time + renderInterval;
 
     const bandsUniform = this.material.uniforms.uBands as UpdateControlledUniform<Float32Array>;
     const historyUniform = this.material.uniforms.uHistory as UpdateControlledUniform<Float32Array>;
-    const historyActivityUniform = this.material.uniforms.uHistoryActivity as UpdateControlledUniform<Float32Array>;
     const colorsUniform = this.material.uniforms.uColors as UpdateControlledUniform<Color[]>;
     bandsUniform.needsUpdate = this.bandsNeedUpload;
     historyUniform.needsUpdate = this.historyNeedsUpload;
-    historyActivityUniform.needsUpdate = this.historyNeedsUpload;
     colorsUniform.needsUpdate = this.paletteNeedsUpload;
     this.renderer.render(this.scene, this.camera);
     this.bandsNeedUpload = false;
@@ -964,7 +670,6 @@ export class FrequencyHelixWebGLVisualizer {
     this.paletteNeedsUpload = false;
     bandsUniform.needsUpdate = false;
     historyUniform.needsUpdate = false;
-    historyActivityUniform.needsUpdate = false;
     colorsUniform.needsUpdate = false;
   }
 
@@ -983,18 +688,15 @@ export class FrequencyHelixWebGLVisualizer {
   reset() {
     this.bandUniform.fill(0);
     this.rawBandScratch.fill(0);
-    this.previousRawBands.fill(0);
     this.historyUniform.fill(0);
-    this.historyActivityUniform.fill(0);
     this.activity = 0;
     this.transient = 0;
+    this.attacks.reset();
     this.visualTime = 0;
     this.lastFrameTime = Number.NaN;
     this.lastCapturedAt = Number.NEGATIVE_INFINITY;
     this.nextRenderAt = Number.NEGATIVE_INFINITY;
-    this.hasAudioFrame = false;
     this.hasHistory = false;
-    this.wasActive = false;
     this.bandsNeedUpload = true;
     this.historyNeedsUpload = true;
   }

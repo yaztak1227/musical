@@ -23,6 +23,7 @@ pub struct AppSettings {
     pub remote_access_global_ip: Option<String>,
     pub remote_access_mode: RemoteAccessMode,
     pub sidebar_collapsed: bool,
+    pub automatic_library_updates: bool,
 }
 
 pub fn load(app: &AppHandle) -> Result<AppSettings, String> {
@@ -71,6 +72,7 @@ fn save_unlocked(app: &AppHandle, settings: &AppSettings) -> Result<(), String> 
         remote_access_global_ip: settings.remote_access_global_ip.clone(),
         remote_access_mode: settings.remote_access_mode,
         sidebar_collapsed: settings.sidebar_collapsed,
+        automatic_library_updates: settings.automatic_library_updates,
     };
     let settings_text =
         serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
@@ -146,6 +148,7 @@ mod settings_tests {
             remote_access_global_ip: Some("203.0.113.8".to_owned()),
             remote_access_mode: RemoteAccessMode::Lan,
             sidebar_collapsed: true,
+            automatic_library_updates: false,
         };
         let value = serde_json::to_value(settings).expect("serialize settings");
 

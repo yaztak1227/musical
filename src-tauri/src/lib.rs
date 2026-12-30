@@ -2,12 +2,14 @@ mod app_config;
 mod app_settings;
 mod atomic_file;
 mod audio_analysis;
+mod discovery;
 mod library;
 mod local_server;
 mod lyrics_sentiment;
 mod mcp_server;
 mod playback_audio;
 mod search_index;
+mod sound_scheduler;
 
 use library::{
     AddTrackToPlaylistRequest, AddTracksToPlaylistRequest, AlbumArtworkUpdateRequest,
@@ -49,7 +51,11 @@ async fn prepare_playback_source(
 
 #[tauri::command]
 fn library_snapshot(app: tauri::AppHandle) -> Result<LibrarySnapshot, String> {
-    library::load_snapshot(&app)
+    let snapshot = library::load_snapshot(&app)?;
+    if !snapshot.albums.is_empty() {
+        sound_scheduler::library_loaded(&app, &snapshot.database_path);
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -58,8 +64,16 @@ fn load_playlist(app: tauri::AppHandle, playlist_id: String) -> Result<PlaylistR
 }
 
 #[tauri::command]
-fn track_lyrics(app: tauri::AppHandle, track_id: String) -> Result<Option<String>, String> {
-    library::load_track_lyrics(&app, &track_id)
+async fn track_lyrics(app: tauri::AppHandle, track_id: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(lyrics) = library::load_track_lyrics(&app, &track_id)? {
+            return Ok(Some(lyrics));
+        }
+        let path = library::load_track_file_path(&app, &track_id)?;
+        Ok(discovery::read_sidecar(std::path::Path::new(&path)))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -71,13 +85,27 @@ fn track_lyrics_analysis(
 }
 
 #[tauri::command]
-fn scan_music_folder(app: tauri::AppHandle, folder_path: String) -> Result<ScanSummary, String> {
-    library::scan_folder(&app, &folder_path)
+async fn scan_music_folder(
+    app: tauri::AppHandle,
+    folder_path: String,
+) -> Result<ScanSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || library::scan_folder(&app, &folder_path))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 fn create_playlist(app: tauri::AppHandle, name: String) -> Result<LibrarySnapshot, String> {
     library::create_playlist(&app, CreatePlaylistRequest { name })
+}
+
+#[tauri::command]
+fn create_playlist_with_tracks(
+    app: tauri::AppHandle,
+    name: String,
+    track_ids: Vec<String>,
+) -> Result<LibrarySnapshot, String> {
+    library::create_playlist_with_tracks(&app, library::CreatePlaylistWithTracksRequest { name, track_ids })
 }
 
 #[tauri::command]
@@ -122,6 +150,16 @@ fn rename_playlist(
 #[tauri::command]
 fn delete_playlist(app: tauri::AppHandle, playlist_id: String) -> Result<LibrarySnapshot, String> {
     library::delete_playlist(&app, DeletePlaylistRequest { playlist_id })
+}
+
+#[tauri::command]
+fn list_deleted_playlists(app: tauri::AppHandle) -> Result<Vec<library::DeletedPlaylistRecord>, String> {
+    library::list_deleted_playlists(&app)
+}
+
+#[tauri::command]
+fn restore_deleted_playlist(app: tauri::AppHandle, archive_id: String) -> Result<LibrarySnapshot, String> {
+    library::restore_deleted_playlist(&app, library::RestoreDeletedPlaylistRequest { archive_id })
 }
 
 #[tauri::command]
@@ -272,6 +310,8 @@ pub fn run() {
             if is_ai_test_mode() {
                 info!("AI test mode enabled; skipping local server and MCP sidecar startup");
             } else {
+                sound_scheduler::start(app.handle())?;
+                library::management::start_watcher(app.handle().clone());
                 match local_server::start(app.handle().clone()) {
                     Ok(url) => {
                         info!("local browser API is available at {url}");
@@ -304,13 +344,36 @@ pub fn run() {
             add_tracks_to_playlist,
             app_status,
             create_playlist,
+            create_playlist_with_tracks,
             create_playlist_from_album,
             delete_playlist,
+            list_deleted_playlists,
+            restore_deleted_playlist,
             inspect_artwork_release,
+            library::management::commands::library_bulk_edit_tags,
+            library::management::commands::library_preview_bulk_tags,
+            library::management::commands::library_undo_bulk_tags,
+            library::management::commands::library_delete_smart_playlist,
+            library::management::commands::library_export_m3u,
+            library::management::commands::library_import_m3u,
+            library::management::commands::library_management_snapshot,
+            library::management::listening_history::library_history_record,
+            library::management::listening_history::library_history_set_enabled,
+            library::management::listening_history::library_history_clear,
+            library::management::listening_history::library_history_on_day,
+            library::management::commands::library_relink_track,
+            library::management::commands::library_preview_batch_relink,
+            library::management::commands::library_apply_batch_relink,
+            library::management::commands::library_restore_backup,
+            library::management::commands::library_preview_restore_backup,
+            library::management::commands::library_save_backup,
+            library::management::commands::library_save_smart_playlist,
+            library::management::commands::library_set_auto_update,
             library_snapshot,
             load_playlist,
             preview_artwork_candidate,
             prepare_playback_source,
+            playback_audio::read_gapless_playback_source,
             remove_playlist_track,
             rename_playlist,
             reorder_playlist_track,
@@ -318,6 +381,12 @@ pub fn run() {
             search_artwork_candidates,
             track_lyrics,
             track_lyrics_analysis,
+            discovery::mood_mix,
+            discovery::read_lrc,
+            discovery::analyze_lyric_lines,
+            discovery::sound_profiles,
+            discovery::analyze_sound,
+            sound_scheduler::configure_sound_analysis,
             update_album_artwork,
             update_album_tags,
             update_playlist_artwork,

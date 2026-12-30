@@ -12,8 +12,18 @@
 @import "./styles/visualizer-queue.css";
 @import "./styles/visualizer-controls.css";
 @import "./styles/tv-display.css";
+@import "./styles/device-playback.css";
 @import "./styles/mcp-inspector.css";
 @import "./styles/responsive-tablet.css";
 @import "./styles/responsive-mobile-layout.css";
 @import "./styles/responsive-mobile-player.css";
 @import "./styles/responsive-wide.css";
+.playlist-recovery {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--app-line);
+}
+
+.playlist-recovery summary { cursor: pointer; }
+.playlist-recovery ul { list-style: none; margin: 8px 0 0; padding: 0; }
+.playlist-recovery li { display: grid; gap: 6px; padding: 8px 0; }
+.playlist-recovery button { width: fit-content; }

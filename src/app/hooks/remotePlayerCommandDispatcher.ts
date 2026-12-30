@@ -2,6 +2,7 @@ import type { QueuedRemotePlayerCommand } from "../../lib/backend";
 import type { Album, EntityId, Track } from "../../types/audio";
 import type { RepeatMode } from "../../types/app";
 import { getAlbumQueueTracks, getNextRepeatMode } from "../../lib/playback";
+import type { QueuePlacement } from "../../features/playback/domain/playbackQueue";
 import {
   getCommandBoolean,
   getCommandEntityId,
@@ -12,6 +13,8 @@ import {
 
 type RemotePlayerCommandContext = {
   albums: Album[];
+  currentTrackId: EntityId | null;
+  enqueueTrackIds: (trackIds: EntityId[], placement: QueuePlacement) => void;
   findAlbumByTrackId: (trackId: EntityId | null) => Album | null;
   findTrackById: (trackId: EntityId | null) => Track | null;
   findTracksByIds: (trackIds: EntityId[]) => Track[];
@@ -27,10 +30,12 @@ type RemotePlayerCommandContext = {
   selectTrack: (track: Track) => void;
   seekTo: (nextTime: number) => void;
   setCurrentTrack: (track: Track | null) => void;
+  restartListeningEpisode: () => void;
   setIsPlaying: (isPlaying: boolean) => void;
   setPlaybackAlbumId: (albumId: EntityId | null) => void;
   setPlaybackPlaylistId: (playlistId: EntityId | null) => void;
-  setPlaybackQueueTrackIds: (trackIds: EntityId[]) => void;
+  setPlaybackQueueTrackIds: (trackIds: EntityId[], currentIndex?: number | null) => void;
+  replacePlaybackQueue: (trackIds: EntityId[], trackId: EntityId | null, position: number | null, autoplay: boolean, playlistId?: EntityId | null, queueIndex?: number | null) => void;
   setIsShuffle: (isShuffle: boolean) => void;
   setRepeatMode: (repeatMode: RepeatMode) => void;
   setSelectedAlbumId: (albumId: EntityId | null) => void;
@@ -54,8 +59,9 @@ const remotePlayerCommandHandlers: Partial<Record<QueuedRemotePlayerCommand["com
   next: (_command, context) => {
     context.playNextTrack();
   },
-  pause: (_command, context) => {
-    context.pausePlayback();
+  pause: (command, context) => {
+    const trackId = getCommandEntityId(command, "trackId");
+    if (trackId === null || trackId === context.currentTrackId) context.pausePlayback();
   },
   play: (_command, context) => {
     context.playPlayback();
@@ -102,6 +108,20 @@ const remotePlayerCommandHandlers: Partial<Record<QueuedRemotePlayerCommand["com
     context.resetPlayerPosition();
     context.setIsPlaying(false);
   },
+  "append-queue": (command, context) => {
+    const trackIds = getCommandEntityIdArray(command, "queueTrackIds") ?? [];
+    context.enqueueTrackIds(trackIds, command.payload?.placement === "next" ? "next" : "end");
+  },
+  "resume-handoff": (command, context) => {
+    const expiresAt = getCommandNumber(command, "expiresAtMs");
+    if (expiresAt !== null && expiresAt < Date.now()) return;
+    const trackId = getCommandEntityId(command, "trackId");
+    const trackIds = getCommandEntityIdArray(command, "queueTrackIds") ?? [];
+    if (trackId === null || !trackIds.includes(trackId) || !context.findTrackById(trackId)) return;
+    const time = getCommandNumber(command, "time") ?? 0;
+    const playlistId = getCommandEntityId(command, "playlistId");
+    context.replacePlaybackQueue(trackIds, trackId, time, getCommandBoolean(command, "playing") ?? false, playlistId, getCommandNumber(command, "queueIndex"));
+  },
   "set-queue": (command, context) => {
     const queueTrackIds = getCommandEntityIdArray(command, "queueTrackIds") ?? [];
     const queue = context.findTracksByIds(queueTrackIds);
@@ -109,11 +129,19 @@ const remotePlayerCommandHandlers: Partial<Record<QueuedRemotePlayerCommand["com
     const currentTrack = context.findTrackById(currentTrackId) ?? queue[0] ?? null;
     const album = context.findAlbumByTrackId(currentTrack?.id ?? null);
     const shouldPlay = getCommandBoolean(command, "isPlaying") ?? getCommandBoolean(command, "play") ?? Boolean(currentTrack);
+    if (shouldPlay && currentTrack && getCommandBoolean(command, "preservePosition")) {
+      context.replacePlaybackQueue(queue.map((track) => track.id), currentTrack.id, null, true);
+      return;
+    }
 
     context.setPlaybackAlbumId(album?.id ?? null);
     context.setPlaybackPlaylistId(null);
-    context.setPlaybackQueueTrackIds(queueTrackIds);
+    context.setPlaybackQueueTrackIds(queue.map((track) => track.id));
     context.setCurrentTrack(currentTrack);
+    if (shouldPlay && currentTrack) {
+      if (context.currentTrackId === currentTrack.id) context.seekTo(0);
+      context.restartListeningEpisode();
+    }
     context.resetPlayerPosition();
     context.setIsPlaying(Boolean(currentTrack) && shouldPlay);
   },
@@ -160,6 +188,10 @@ function playRemoteAlbum(
   context.setPlaybackPlaylistId(null);
   context.setPlaybackQueueTrackIds(nextQueue.map((track) => track.id));
   context.setCurrentTrack(firstTrack);
+  if (firstTrack) {
+    if (context.currentTrackId === firstTrack.id) context.seekTo(0);
+    context.restartListeningEpisode();
+  }
   context.resetPlayerPosition();
   context.setIsPlaying(Boolean(firstTrack));
 }
@@ -179,8 +211,10 @@ function playRemoteTrack(
   context.setIsShuffle(shouldShuffle);
   context.setPlaybackAlbumId(album?.id ?? albumId);
   context.setPlaybackPlaylistId(getCommandEntityId(command, "playlistId"));
-  context.setPlaybackQueueTrackIds(nextQueue.map((track) => track.id));
+  context.setPlaybackQueueTrackIds(nextQueue.map((track) => track.id), getCommandNumber(command, "queueIndex"));
   context.setCurrentTrack(track);
+  if (context.currentTrackId === track.id) context.seekTo(0);
+  context.restartListeningEpisode();
   context.resetPlayerPosition();
   context.setIsPlaying(true);
 }

@@ -539,3 +539,21 @@
     height: 14px;
   }
 }
+
+.visualizer-lyrics-textbox p[aria-current="true"] {
+  color: white;
+  text-shadow: 0 0 10px var(--visualizer-color-0);
+  background: rgba(255,255,255,.13);
+  border-radius: 4px;
+}
+.visualizer-lyrics-header button {
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: rgba(255,255,255,.8);
+  border: 1px solid rgba(255,255,255,.24);
+  font-size: .75rem;
+}
+.visualizer-lyrics-header button[aria-pressed="true"] {
+  color: white;
+  background: rgba(255,255,255,.22);
+}

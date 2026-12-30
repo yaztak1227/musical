@@ -62,6 +62,7 @@ export type VisualizerWebglRenderInput = {
 };
 
 export type VisualizerCanvasRenderInput = {
+  lyricMood?: number;
   context: CanvasRenderingContext2D;
   values: Uint8Array;
   width: number;

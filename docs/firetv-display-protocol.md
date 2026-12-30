@@ -308,3 +308,19 @@ type TvPlayerEvent =
 - Invalid session id closes the socket.
 - Stale snapshots are ignored if a newer snapshot was already applied.
 - Client reconnect always requests a fresh snapshot.
+
+## Playback Handoff and TV Controls
+
+The playback transfer uses the LAN local server alongside the display WebSocket. An active TV polls `POST /api/tv/handoff/poll` with its per-page `televisionId`. The desktop reads active receivers with `GET /api/tv/handoff` and starts a transfer with `POST /api/tv/handoff`. A matching TV receives a transfer ID, current track ID, ordered queue IDs, position in seconds and play state, plus source IDs where available. The TV reports success or failure to `POST /api/tv/handoff/ack`. A successful acknowledgment can pause the desktop if it still plays the same track.
+
+The TV calls `POST /api/tv/handoff/to-desktop` with the same playback fields to transfer to the PC. The server validates the track against the current library and queues a position-aware resume. The TV waits for post-transfer desktop state publication to confirm the track, position and play state before pausing. Offers expire after 15 seconds, and active receivers must have polled within eight seconds.
+
+Both directions include `queueIndex`, the zero-based position of the selected occurrence within `queueTrackIds`. A receiver uses the index when it points to `trackId`; otherwise it falls back to the first matching ID for older senders. The server adjusts the index if unavailable tracks before it are removed from a TV-to-desktop transfer. This keeps a queue such as A → B → A → C on its later A so the next track is C.
+
+`POST /api/tv/favorite` persists the requested favorite flag while preserving rating. `POST /api/tv/mood-mix` accepts `calm`, `upbeat` or `melancholy`, and returns a status and ordered track IDs from the local lyrics recommender.
+
+`/remote` uses the existing remote player state and command API. `/party` reads and appends tracks through `GET /api/party/tracks` and `POST /api/party/add` with `X-Musical-Party-Token`. The desktop alone creates and ends invitations through `/api/party/host`. Guest results project track IDs, titles, artists and album names. The party token stays in the link fragment and is sent as a header for guest API requests.
+
+The desktop can select guest-only access through a local `POST /api/local-dev-access` with `{"enabled":false,"guestOnly":true}`. While an invitation is active, remote clients can load the party page and its assets and use the two token-protected party endpoints. TV, WebSocket, media and general player access remain closed. Restarting the host returns guest-only access to private mode.
+
+The TV snapshot and `GET` or `POST /api/track_lyrics` prefer the original LRC with timestamps for synchronized display and fall back to the stored lyrics. The HTTP response preserves the original timestamps. The WebSocket snapshot supplies `mode: "synced"` and sorted lines with `startSeconds` after applying the LRC offset. Switching away from LAN blocks new TV connections and closes existing remote display sockets at their next frame or timeout.

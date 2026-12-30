@@ -69,7 +69,7 @@ pub struct PlaylistRecord {
     pub tracks: Vec<TrackRecord>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PlaylistFile {
     pub(super) version: u8,
@@ -204,6 +204,13 @@ pub struct CreatePlaylistRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CreatePlaylistWithTracksRequest {
+    pub name: String,
+    pub track_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AddTrackToPlaylistRequest {
     pub playlist_id: String,
     pub track_id: String,
@@ -227,6 +234,20 @@ pub struct RenamePlaylistRequest {
 #[serde(rename_all = "camelCase")]
 pub struct DeletePlaylistRequest {
     pub playlist_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreDeletedPlaylistRequest {
+    pub archive_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedPlaylistRecord {
+    pub archive_id: String,
+    pub name: String,
+    pub track_count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -387,6 +408,9 @@ pub(super) struct PendingTrack {
     pub(super) file_size: i64,
     pub(super) initial_rating: Option<i64>,
     pub(super) lyrics: Option<String>,
+    pub(super) year: Option<i64>,
+    pub(super) genre: Option<String>,
+    pub(super) missing_core_tags: bool,
 }
 
 #[derive(Debug)]

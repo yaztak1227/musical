@@ -99,70 +99,128 @@ impl TrackAnalysisBytes {
     }
 }
 
-pub fn get_or_analyze_track(
+pub(crate) fn get_or_analyze_track_with_consumer(
     app: &AppHandle,
     track_id: &str,
     file_path: &str,
+    consumer: &mut dyn FnMut(u32, &[f32]),
 ) -> Result<TrackAnalysisLoad, String> {
-    let cache_key = TrackAnalysisCacheKey::from_file(track_id, file_path)?;
-    let cached_analysis = {
-        let _cache_guard = audio_analysis_cache_lock()
-            .lock()
-            .map_err(|error| error.to_string())?;
-        match open_existing_cache_database(app)? {
-            Some(connection) => load_cached_track_analysis(&connection, &cache_key)?,
-            None => None,
-        }
+    let analysis = match get_or_analyze_track_data(app, track_id, file_path, consumer)? {
+        TrackAnalysisData::Cached(cached) => cached.into_analysis(track_id)?,
+        TrackAnalysisData::Fresh(analysis) => analysis,
     };
-    if let Some(analysis) = cached_analysis {
-        debug!(
-            "audio analysis cache hit track_id={} frames={}",
-            track_id,
-            analysis.frames.len(),
-        );
-        return Ok(TrackAnalysisLoad {
-            analysis,
-            is_complete: true,
-        });
-    }
-
-    debug!("audio analysis cache miss track_id={track_id}");
-    let analysis = analyze_track_file(track_id, file_path)?;
-    if let Err(error) = save_track_analysis_cache(app, &cache_key, &analysis) {
-        warn!("audio analysis cache save failed for {track_id}: {error}");
-    }
     Ok(TrackAnalysisLoad {
         analysis,
         is_complete: true,
     })
 }
 
-fn analyze_track_file(track_id: &str, file_path: &str) -> Result<TrackAnalysis, String> {
-    let decoded = decode_mono_samples(file_path)?;
-    let duration = decoded.samples.len() as f64 / decoded.sample_rate.max(1) as f64;
-    let frames = analyze_samples_range(
-        track_id,
-        decoded.sample_rate,
-        &decoded.samples,
-        0.0,
-        duration,
-    );
-
-    Ok(TrackAnalysis {
-        frame_interval_ms: AUDIO_ANALYSIS_FRAME_INTERVAL_MS,
-        frames,
-    })
+pub(crate) fn get_or_analyze_track_bytes_with_consumer(
+    app: &AppHandle,
+    track_id: &str,
+    file_path: &str,
+    consumer: &mut dyn FnMut(u32, &[f32]),
+) -> Result<TrackAnalysisBytes, String> {
+    match get_or_analyze_track_data(app, track_id, file_path, consumer)? {
+        TrackAnalysisData::Cached(cached) => cached.into_bytes(track_id),
+        TrackAnalysisData::Fresh(analysis) => Ok(TrackAnalysisBytes::from_frames(
+            track_id,
+            analysis.frame_interval_ms,
+            true,
+            &analysis.frames,
+        )),
+    }
 }
 
-fn save_track_analysis_cache(
+enum TrackAnalysisData {
+    Cached(CachedTrackAnalysis),
+    Fresh(TrackAnalysis),
+}
+
+fn get_or_analyze_track_data(
     app: &AppHandle,
+    track_id: &str,
+    file_path: &str,
+    consumer: &mut dyn FnMut(u32, &[f32]),
+) -> Result<TrackAnalysisData, String> {
+    let database_path = cache_database_path(app, false)?;
+    let identity = TrackAnalysisFileIdentity::from_file(track_id, file_path)?;
+    let has_candidate = {
+        let _cache_guard = audio_analysis_cache_lock()
+            .lock()
+            .map_err(|error| error.to_string())?;
+        match open_existing_cache_database_at(&database_path)? {
+            Some(connection) => has_cached_track_candidate(&connection, &identity)?,
+            None => false,
+        }
+    };
+    if has_candidate {
+        // A matching path and mtime alone are insufficient: preserve the v5
+        // cache's stream-hash validation before accepting a saved analysis.
+        let cache_key = identity.cache_key(audio_stream_md5(file_path)?)?;
+        let cached = {
+            let _cache_guard = audio_analysis_cache_lock()
+                .lock()
+                .map_err(|error| error.to_string())?;
+            match open_existing_cache_database_at(&database_path)? {
+                Some(connection) => load_cached_track_analysis_data(&connection, &cache_key)?,
+                None => None,
+            }
+        };
+        if let Some(cached) = cached {
+            debug!(
+                "audio analysis cache hit track_id={} frames={}",
+                track_id, cached.frame_count
+            );
+            return Ok(TrackAnalysisData::Cached(cached));
+        }
+    }
+
+    debug!("audio analysis cache miss track_id={track_id}");
+    let (analysis, stream_hash) = analyze_track_file_and_hash(track_id, file_path, consumer)?;
+    let cache_key = identity.cache_key(stream_hash)?;
+    // A library switch or file replacement while decoding must not write a
+    // stale result into the newly selected library's cache.
+    if cache_database_path(app, false).is_ok_and(|path| path == database_path)
+        && identity.matches_current_file()
+    {
+        if let Err(error) = save_track_analysis_cache_at(&database_path, &cache_key, &analysis) {
+            warn!("audio analysis cache save failed for {track_id}: {error}");
+        }
+    }
+    Ok(TrackAnalysisData::Fresh(analysis))
+}
+
+fn analyze_track_file_and_hash(
+    track_id: &str,
+    file_path: &str,
+    consumer: &mut dyn FnMut(u32, &[f32]),
+) -> Result<(TrackAnalysis, String), String> {
+    let mut analyzer = FrameStream::new(track_id);
+    let (_, stream_hash) = stream_mono_with_hash(file_path, &mut |rate, packet| {
+        analyzer.push(rate, packet);
+        consumer(rate, packet);
+    })?;
+
+    Ok((
+        TrackAnalysis {
+            frame_interval_ms: AUDIO_ANALYSIS_FRAME_INTERVAL_MS,
+            frames: analyzer.finish(),
+        },
+        stream_hash,
+    ))
+}
+
+fn save_track_analysis_cache_at(
+    database_path: &Path,
     cache_key: &TrackAnalysisCacheKey,
     analysis: &TrackAnalysis,
 ) -> Result<(), String> {
     let _cache_guard = audio_analysis_cache_lock()
         .lock()
         .map_err(|error| error.to_string())?;
-    let database_path = cache_database_path(app, true)?;
+    let cache_dir = database_path.parent().ok_or("audio.analysis.cachePath")?;
+    fs::create_dir_all(cache_dir).map_err(to_error_string)?;
     let connection = open_cache_database_at(&database_path).map_err(|error| {
         format!(
             "audio.analysis.cacheOpen\t{}\t{error}",
@@ -198,12 +256,50 @@ struct TrackAnalysisCacheKey {
     track_id: String,
 }
 
-fn open_existing_cache_database(app: &AppHandle) -> Result<Option<Connection>, String> {
-    let database_path = cache_database_path(app, false)?;
-    if !database_path.exists() || !cache_schema_is_current(&database_path)? {
+struct TrackAnalysisFileIdentity {
+    file_modified_ms: i64,
+    file_path: String,
+    file_size: u64,
+    track_id: String,
+}
+
+impl TrackAnalysisFileIdentity {
+    fn from_file(track_id: &str, file_path: &str) -> Result<Self, String> {
+        let metadata = fs::metadata(file_path)
+            .map_err(|error| format!("audio.analysis.metadata\t{file_path}\t{error}"))?;
+        Ok(Self {
+            file_modified_ms: file_modified_millis_from_metadata(file_path, &metadata)?,
+            file_path: file_path.to_owned(),
+            file_size: metadata.len(),
+            track_id: track_id.to_owned(),
+        })
+    }
+
+    fn cache_key(&self, stream_hash: String) -> Result<TrackAnalysisCacheKey, String> {
+        Ok(TrackAnalysisCacheKey {
+            analyzed_at: unix_timestamp_seconds()?,
+            file_modified_ms: self.file_modified_ms,
+            file_path: self.file_path.clone(),
+            stream_hash,
+            track_id: self.track_id.clone(),
+        })
+    }
+
+    fn matches_current_file(&self) -> bool {
+        let Ok(metadata) = fs::metadata(&self.file_path) else {
+            return false;
+        };
+        metadata.len() == self.file_size
+            && file_modified_millis_from_metadata(&self.file_path, &metadata)
+                .is_ok_and(|modified| modified == self.file_modified_ms)
+    }
+}
+
+fn open_existing_cache_database_at(database_path: &Path) -> Result<Option<Connection>, String> {
+    if !database_path.exists() || !cache_schema_is_current(database_path)? {
         return Ok(None);
     }
-    open_cache_read_connection(&database_path).map(Some)
+    open_cache_read_connection(database_path).map(Some)
 }
 
 fn open_cache_database_at(database_path: &Path) -> Result<Connection, String> {
@@ -380,10 +476,87 @@ fn cache_schema_is_current(database_path: &Path) -> Result<bool, String> {
     Ok(version.as_deref() == Some(AUDIO_ANALYSIS_CACHE_VERSION.to_string().as_str()))
 }
 
+fn has_cached_track_candidate(
+    connection: &Connection,
+    identity: &TrackAnalysisFileIdentity,
+) -> Result<bool, String> {
+    let analyzed_at = unix_timestamp_seconds()?;
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM track_analysis_cache
+                WHERE track_uuid = ?1
+                  AND file_path = ?2
+                  AND file_modified_ms = ?3
+                  AND (?4 <= 0 OR analyzed_at >= ?5)
+                  AND analysis_version = ?6
+             )",
+            params![
+                identity.track_id,
+                identity.file_path,
+                identity.file_modified_ms,
+                AUDIO_ANALYSIS_CACHE_TTL_SECONDS,
+                analyzed_at - AUDIO_ANALYSIS_CACHE_TTL_SECONDS,
+                AUDIO_ANALYSIS_CACHE_VERSION,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(to_error_string)
+}
+
+struct CachedTrackAnalysis {
+    frame_interval_ms: f64,
+    start_time_ms: f64,
+    bucket_count: i64,
+    frame_count: i64,
+    frames_blob: Vec<u8>,
+}
+
+impl CachedTrackAnalysis {
+    fn into_analysis(self, track_id: &str) -> Result<TrackAnalysis, String> {
+        let frames = frames_from_blob(
+            track_id,
+            self.frame_interval_ms,
+            self.start_time_ms,
+            self.bucket_count,
+            self.frame_count,
+            &self.frames_blob,
+        )?;
+        Ok(TrackAnalysis {
+            frame_interval_ms: self.frame_interval_ms,
+            frames,
+        })
+    }
+
+    fn into_bytes(self, track_id: &str) -> Result<TrackAnalysisBytes, String> {
+        let (bucket_count, frame_count) =
+            validate_frame_blob(self.bucket_count, self.frame_count, self.frames_blob.len())?;
+        Ok(TrackAnalysisBytes {
+            bucket_count,
+            frame_count,
+            frame_interval_ms: self.frame_interval_ms,
+            is_complete: true,
+            start_time_ms: self.start_time_ms,
+            track_id: track_id.to_owned(),
+            values: self.frames_blob,
+        })
+    }
+}
+
+#[cfg(test)]
 fn load_cached_track_analysis(
     connection: &Connection,
     cache_key: &TrackAnalysisCacheKey,
 ) -> Result<Option<TrackAnalysis>, String> {
+    load_cached_track_analysis_data(connection, cache_key)?
+        .map(|cached| cached.into_analysis(&cache_key.track_id))
+        .transpose()
+}
+
+fn load_cached_track_analysis_data(
+    connection: &Connection,
+    cache_key: &TrackAnalysisCacheKey,
+) -> Result<Option<CachedTrackAnalysis>, String> {
     connection
         .query_row(
             "SELECT frame_interval_ms, start_time_ms, bucket_count, frame_count, frames_blob
@@ -409,34 +582,17 @@ fn load_cached_track_analysis(
                 let bucket_count = row.get::<_, i64>(2)?;
                 let frame_count = row.get::<_, i64>(3)?;
                 let frames_blob = row.get::<_, Vec<u8>>(4)?;
-                Ok((
+                Ok(CachedTrackAnalysis {
                     frame_interval_ms,
                     start_time_ms,
                     bucket_count,
                     frame_count,
                     frames_blob,
-                ))
-            },
-        )
-        .optional()
-        .map_err(to_error_string)?
-        .map(
-            |(frame_interval_ms, start_time_ms, bucket_count, frame_count, frames_blob)| {
-                let frames = frames_from_blob(
-                    &cache_key.track_id,
-                    frame_interval_ms,
-                    start_time_ms,
-                    bucket_count,
-                    frame_count,
-                    &frames_blob,
-                )?;
-                Ok(TrackAnalysis {
-                    frame_interval_ms,
-                    frames,
                 })
             },
         )
-        .transpose()
+        .optional()
+        .map_err(to_error_string)
 }
 
 fn save_cached_track_analysis(
@@ -522,16 +678,7 @@ fn frames_from_blob(
     frame_count: i64,
     blob: &[u8],
 ) -> Result<Vec<AudioAnalysisFrame>, String> {
-    let bucket_count = usize::try_from(bucket_count)
-        .map_err(|_| "audio.analysis.invalidBucketCount".to_owned())?;
-    let frame_count =
-        usize::try_from(frame_count).map_err(|_| "audio.analysis.invalidFrameCount".to_owned())?;
-    let expected_len = bucket_count
-        .checked_mul(frame_count)
-        .ok_or_else(|| "audio.analysis.invalidFrameBlob".to_owned())?;
-    if bucket_count == 0 || blob.len() != expected_len {
-        return Err("audio.analysis.invalidFrameBlob".to_owned());
-    }
+    let (bucket_count, _) = validate_frame_blob(bucket_count, frame_count, blob.len())?;
 
     Ok(blob
         .chunks_exact(bucket_count)
@@ -542,6 +689,24 @@ fn frames_from_blob(
             values: values.to_vec(),
         })
         .collect())
+}
+
+fn validate_frame_blob(
+    bucket_count: i64,
+    frame_count: i64,
+    blob_len: usize,
+) -> Result<(usize, usize), String> {
+    let bucket_count = usize::try_from(bucket_count)
+        .map_err(|_| "audio.analysis.invalidBucketCount".to_owned())?;
+    let frame_count =
+        usize::try_from(frame_count).map_err(|_| "audio.analysis.invalidFrameCount".to_owned())?;
+    let expected_len = bucket_count
+        .checked_mul(frame_count)
+        .ok_or_else(|| "audio.analysis.invalidFrameBlob".to_owned())?;
+    if bucket_count == 0 || blob_len != expected_len {
+        return Err("audio.analysis.invalidFrameBlob".to_owned());
+    }
+    Ok((bucket_count, frame_count))
 }
 
 struct OffsetMediaSource {
@@ -612,31 +777,21 @@ impl MediaSource for OffsetMediaSource {
     }
 }
 
-fn open_audio_file_for_probe(path: &Path, file_path: &str) -> Result<Box<dyn MediaSource>, String> {
+fn open_audio_source(file_path: &str) -> Result<(MediaSourceStream, Hint), String> {
+    let path = Path::new(file_path);
     let mut file = File::open(path)
         .map_err(|error| format!("audio.analysis.fileOpen\t{file_path}\t{error}"))?;
-    if let Some(offset) = detect_rmp3_data_offset(&mut file)? {
-        return Ok(Box::new(OffsetMediaSource::new(file, offset)?));
-    }
-    Ok(Box::new(file))
-}
-
-fn make_audio_probe_hint<'a>(path: &'a Path, file_path: &str) -> Result<Hint, String> {
     let mut hint = Hint::new();
-    if detect_rmp3_data_offset(
-        &mut File::open(path)
-            .map_err(|error| format!("audio.analysis.fileOpen\t{file_path}\t{error}"))?,
-    )?
-    .is_some()
-    {
+    let source: Box<dyn MediaSource> = if let Some(offset) = detect_rmp3_data_offset(&mut file)? {
         hint.with_extension("mp3");
-        return Ok(hint);
-    }
-
-    if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
-        hint.with_extension(extension);
-    }
-    Ok(hint)
+        Box::new(OffsetMediaSource::new(file, offset)?)
+    } else {
+        if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
+            hint.with_extension(extension);
+        }
+        Box::new(file)
+    };
+    Ok((MediaSourceStream::new(source, Default::default()), hint))
 }
 
 fn detect_rmp3_data_offset(file: &mut File) -> Result<Option<u64>, String> {
@@ -707,26 +862,8 @@ fn find_rmp3_data_offset(bytes: &[u8], base_offset: u64) -> Option<u64> {
     None
 }
 
-impl TrackAnalysisCacheKey {
-    fn from_file(track_id: &str, file_path: &str) -> Result<Self, String> {
-        let metadata = fs::metadata(file_path)
-            .map_err(|error| format!("audio.analysis.metadata\t{file_path}\t{error}"))?;
-        let file_modified_ms = file_modified_millis_from_metadata(file_path, &metadata)?;
-        Ok(Self {
-            analyzed_at: unix_timestamp_seconds()?,
-            file_modified_ms,
-            file_path: file_path.to_owned(),
-            stream_hash: audio_stream_md5(file_path)?,
-            track_id: track_id.to_owned(),
-        })
-    }
-}
-
 fn audio_stream_md5(file_path: &str) -> Result<String, String> {
-    let path = Path::new(file_path);
-    let file = open_audio_file_for_probe(path, file_path)?;
-    let media_stream = MediaSourceStream::new(file, Default::default());
-    let hint = make_audio_probe_hint(path, file_path)?;
+    let (media_stream, hint) = open_audio_source(file_path)?;
     let probed = symphonia::default::get_probe()
         .format(
             &hint,
@@ -787,16 +924,28 @@ fn to_error_string<E: std::fmt::Display>(error: E) -> String {
     error.to_string()
 }
 
-struct DecodedSamples {
-    sample_rate: u32,
-    samples: Vec<f32>,
+pub(crate) fn stream_mono(
+    file_path: &str,
+    mut consume: impl FnMut(u32, &[f32]),
+) -> Result<u32, String> {
+    stream_mono_impl(file_path, &mut consume, None)
 }
 
-fn decode_mono_samples(file_path: &str) -> Result<DecodedSamples, String> {
-    let path = Path::new(file_path);
-    let file = open_audio_file_for_probe(path, file_path)?;
-    let media_stream = MediaSourceStream::new(file, Default::default());
-    let hint = make_audio_probe_hint(path, file_path)?;
+fn stream_mono_with_hash(
+    file_path: &str,
+    consume: &mut dyn FnMut(u32, &[f32]),
+) -> Result<(u32, String), String> {
+    let mut context = md5::Context::new();
+    let rate = stream_mono_impl(file_path, consume, Some(&mut context))?;
+    Ok((rate, format!("{:x}", context.compute())))
+}
+
+fn stream_mono_impl(
+    file_path: &str,
+    consume: &mut dyn FnMut(u32, &[f32]),
+    mut stream_hash: Option<&mut md5::Context>,
+) -> Result<u32, String> {
+    let (media_stream, hint) = open_audio_source(file_path)?;
 
     let probed = symphonia::default::get_probe()
         .format(
@@ -836,6 +985,9 @@ fn decode_mono_samples(file_path: &str) -> Result<DecodedSamples, String> {
         if packet.track_id() != track_id {
             continue;
         }
+        if let Some(context) = stream_hash.as_deref_mut() {
+            context.consume(&packet.data);
+        }
 
         let decoded = match decoder.decode(&packet) {
             Ok(decoded) => decoded,
@@ -847,13 +999,16 @@ fn decode_mono_samples(file_path: &str) -> Result<DecodedSamples, String> {
             Err(error) => return Err(format!("audio.analysis.decode\t{file_path}\t{error}")),
         };
 
-        append_mono_samples(decoded, &mut samples);
+        if let AudioBufferRef::F32(buffer) = decoded {
+            consume(sample_rate, buffer.chan(0));
+        } else {
+            samples.clear();
+            append_mono_samples(decoded, &mut samples);
+            consume(sample_rate, &samples);
+        }
     }
 
-    Ok(DecodedSamples {
-        sample_rate,
-        samples,
-    })
+    Ok(sample_rate)
 }
 
 fn append_mono_samples(buffer: AudioBufferRef<'_>, target: &mut Vec<f32>) {
@@ -879,6 +1034,101 @@ where
     target.extend(channel.iter().map(|sample| (*sample).into_sample()));
 }
 
+// Keep only the next FFT window between decoder packets. Depending on the
+// sample rate, the 33 ms hop can overlap windows or skip decoded samples.
+struct FrameStream<'a> {
+    track_id: &'a str,
+    frames: Vec<AudioAnalysisFrame>,
+    rate: u32,
+    hop: usize,
+    skip: usize,
+    filled: usize,
+    samples: [f32; AUDIO_ANALYSIS_FFT_SIZE],
+    previous_decibels: [f32; AUDIO_ANALYSIS_BUCKETS],
+    fft: Arc<dyn rustfft::Fft<f32>>,
+    window: &'static [f32],
+    buffer: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
+}
+
+impl<'a> FrameStream<'a> {
+    fn new(track_id: &'a str) -> Self {
+        static FFT: OnceLock<Arc<dyn rustfft::Fft<f32>>> = OnceLock::new();
+        static WINDOW: OnceLock<Vec<f32>> = OnceLock::new();
+        let fft = FFT.get_or_init(|| FftPlanner::new().plan_fft_forward(AUDIO_ANALYSIS_FFT_SIZE));
+        Self {
+            track_id,
+            frames: Vec::new(),
+            rate: 0,
+            hop: 0,
+            skip: 0,
+            filled: 0,
+            samples: [0.0; AUDIO_ANALYSIS_FFT_SIZE],
+            previous_decibels: [AUDIO_ANALYSER_MIN_DECIBELS; AUDIO_ANALYSIS_BUCKETS],
+            fft: fft.clone(),
+            window: WINDOW.get_or_init(|| make_hann_window(AUDIO_ANALYSIS_FFT_SIZE)),
+            buffer: vec![Complex::default(); AUDIO_ANALYSIS_FFT_SIZE],
+            scratch: vec![Complex::default(); fft.get_inplace_scratch_len()],
+        }
+    }
+
+    fn push(&mut self, rate: u32, mut packet: &[f32]) {
+        if rate == 0 {
+            return;
+        }
+        if self.rate == 0 {
+            self.rate = rate;
+            self.hop = ((rate as f64 * AUDIO_ANALYSIS_FRAME_INTERVAL_MS) / 1000.0)
+                .round()
+                .max(1.0) as usize;
+        }
+        while !packet.is_empty() {
+            let skipped = packet.len().min(self.skip);
+            self.skip -= skipped;
+            packet = &packet[skipped..];
+            let count = packet.len().min(AUDIO_ANALYSIS_FFT_SIZE - self.filled);
+            self.samples[self.filled..self.filled + count].copy_from_slice(&packet[..count]);
+            self.filled += count;
+            packet = &packet[count..];
+            if self.filled == AUDIO_ANALYSIS_FFT_SIZE {
+                self.emit();
+            }
+        }
+    }
+
+    fn emit(&mut self) {
+        for ((bin, sample), weight) in self
+            .buffer
+            .iter_mut()
+            .zip(self.samples.iter())
+            .zip(self.window)
+        {
+            *bin = Complex::new(sample * weight, 0.0);
+        }
+        self.fft
+            .process_with_scratch(&mut self.buffer, &mut self.scratch);
+        self.frames.push(AudioAnalysisFrame {
+            timecode: (self.frames.len() * self.hop) as f64 / self.rate as f64,
+            track_id: self.track_id.to_owned(),
+            values: make_analyser_buckets(&self.buffer, &mut self.previous_decibels),
+        });
+        self.skip = self.hop.saturating_sub(self.filled);
+        if self.hop < self.filled {
+            self.samples.copy_within(self.hop..self.filled, 0);
+        }
+        self.filled = self.filled.saturating_sub(self.hop);
+    }
+
+    fn finish(mut self) -> Vec<AudioAnalysisFrame> {
+        while self.filled > 0 {
+            self.samples[self.filled..].fill(0.0);
+            self.emit();
+        }
+        self.frames
+    }
+}
+
+#[cfg(test)]
 fn analyze_samples_range(
     track_id: &str,
     sample_rate: u32,
@@ -1049,6 +1299,131 @@ mod tests {
         assert_eq!(restored[0].timecode, 1.5);
         assert_eq!(restored[1].timecode, 1.533);
         assert_eq!(restored[1].values, vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn streamed_frames_match_whole_track_at_packet_and_eof_boundaries() {
+        for rate in [8_000, 11_025, 16_000, 22_050, 44_100, 48_000] {
+            let hop = ((rate as f64 * AUDIO_ANALYSIS_FRAME_INTERVAL_MS) / 1000.0)
+                .round()
+                .max(1.0) as usize;
+            for length in [
+                0,
+                1,
+                AUDIO_ANALYSIS_FFT_SIZE - 1,
+                AUDIO_ANALYSIS_FFT_SIZE,
+                AUDIO_ANALYSIS_FFT_SIZE + 1,
+                hop.saturating_sub(1),
+                hop,
+                hop + 1,
+                hop * 2 + 7,
+                hop * 3 + AUDIO_ANALYSIS_FFT_SIZE - 1,
+            ] {
+                let samples: Vec<f32> = (0..length)
+                    .map(|index| ((index * 37 % 101) as f32 - 50.0) / 50.0)
+                    .collect();
+                let duration = samples.len() as f64 / rate as f64;
+                let expected = analyze_samples_range("track", rate, &samples, 0.0, duration);
+                for packet_size in [1, 17, 511, 1024, 4096] {
+                    let mut stream = FrameStream::new("track");
+                    for packet in samples.chunks(packet_size) {
+                        stream.push(rate, packet);
+                    }
+                    let actual = stream.finish();
+                    assert_eq!(
+                        actual.len(),
+                        expected.len(),
+                        "rate={rate} length={length} packet={packet_size}"
+                    );
+                    for (actual, expected) in actual.iter().zip(&expected) {
+                        assert_eq!(actual.timecode.to_bits(), expected.timecode.to_bits());
+                        assert_eq!(actual.track_id, expected.track_id);
+                        assert_eq!(
+                            actual.values, expected.values,
+                            "rate={rate} length={length} packet={packet_size}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_bytes_use_blob_without_frame_reconstruction() {
+        let cached = CachedTrackAnalysis {
+            frame_interval_ms: 33.0,
+            start_time_ms: 1500.0,
+            bucket_count: 3,
+            frame_count: 2,
+            frames_blob: vec![1, 2, 3, 4, 5, 6],
+        };
+        let bytes = cached.into_bytes("track-a").expect("cached bytes");
+        assert_eq!(bytes.values, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(bytes.bucket_count, 3);
+        assert_eq!(bytes.frame_count, 2);
+        assert_eq!(bytes.start_time_ms, 1500.0);
+        assert_eq!(bytes.track_id, "track-a");
+    }
+
+    #[test]
+    fn decoded_packet_hash_matches_existing_stream_identity() {
+        let file_path = std::env::temp_dir().join(format!(
+            "musical-audio-stream-hash-{}-{}.wav",
+            std::process::id(),
+            unix_timestamp_seconds().expect("time")
+        ));
+        let pcm: Vec<u8> = (0..1024)
+            .flat_map(|index| ((index as i16) * 17).to_le_bytes())
+            .collect();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8_000u32.to_le_bytes());
+        bytes.extend_from_slice(&16_000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&pcm);
+        fs::write(&file_path, bytes).expect("write wav");
+
+        let file_path_str = file_path.to_str().expect("temp path");
+        let expected = audio_stream_md5(file_path_str).expect("existing hash");
+        let mut sample_count = 0usize;
+        let (_, actual) = stream_mono_with_hash(file_path_str, &mut |_, packet| {
+            sample_count += packet.len();
+        })
+        .expect("decode and hash");
+        let mut samples = Vec::new();
+        let rate = stream_mono(file_path_str, |_, packet| samples.extend_from_slice(packet))
+            .expect("decode baseline samples");
+        let expected_frames = analyze_samples_range(
+            "track",
+            rate,
+            &samples,
+            0.0,
+            samples.len() as f64 / rate as f64,
+        );
+        let mut combined_samples = 0;
+        let (combined, combined_hash) =
+            analyze_track_file_and_hash("track", file_path_str, &mut |_, packet| {
+                combined_samples += packet.len()
+            })
+            .expect("combined analysis");
+        fs::remove_file(&file_path).expect("remove wav");
+        assert_eq!(sample_count, 1024);
+        assert_eq!(actual, expected);
+        assert_eq!(combined_samples, sample_count);
+        assert_eq!(combined_hash, expected);
+        assert_eq!(combined.frames.len(), expected_frames.len());
+        for (actual, expected) in combined.frames.iter().zip(expected_frames.iter()) {
+            assert_eq!(actual.timecode.to_bits(), expected.timecode.to_bits());
+            assert_eq!(actual.values, expected.values);
+        }
     }
 
     #[test]

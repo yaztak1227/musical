@@ -52,6 +52,14 @@ The common playback model includes:
 
 ### What It Can Do
 
+- Desktop playlist deletion requires confirmation and supports recovery. Saving a queue or mix keeps the order. Playback transfers and phone views distinguish repeated occurrences of a track.
+- Desktop tools include batch relinking, backup previews, bulk tag undo and listening history with pause and clear controls. Smart playlists support listening activity, tempo and energy.
+- Scans index sidecar LRC text when embedded lyrics are absent. TV playback prefers timed sidecars.
+- [Library tools](../docs/library-upgrades.md) covers smart playlists, duplicate and missing metadata checks, bulk tags, relinking, M3U/M3U8 transfer, metadata backups and automatic updates.
+- Desktop [sound analysis](../docs/audio-analysis-performance.ja.md) starts ten seconds after library load, prioritizes the queue and recently played albums, and remembers pauses per library.
+- [Discover music](../docs/music-discovery.ja.md) builds mixes from moods or acoustic features and starts radio from the current track.
+- [Playback controls](../docs/playback-upgrades.md) include queue editing, paused session restore, gapless playback for supported files, volume normalization, failure skipping, sleep timers and an always-on-top mini player.
+
 Library:
 
 - Choose a local music folder through the native Tauri folder picker.
@@ -96,7 +104,7 @@ Playback:
 - Play/pause, previous, next, seek, mute, volume, shuffle, and repeat.
 - Restart the current track when pressing previous after more than 3 seconds of
   playback.
-- Continue after track end according to repeat/shuffle rules.
+- Resolve track end using the sleep timer, repeat, shuffle and queue order.
 - Display a queue popover from the player.
 - Open Player mode with artwork, visualizer, lyrics panel, queue controls, and
   transport controls.
@@ -168,8 +176,8 @@ Desktop Player mode buttons and tabs:
   - Persists to `localStorage` key `musical.visualizerChibiMode`.
   - Double-click/double-tap toggles the hidden Chibi orchestra scene and does not persist it as the normal visualizer mode.
 - Visualizer mode button group:
-  - Selects `Wave`, `Spectrum`, `Circle`, `Peaks`, `Aurora`, `Starfield`, `DNA Helix`, `Flowing ink`, or `VU meters`. Each DNA Helix rung is a low-to-high frequency snapshot, with newer snapshots entering at the bottom of the timeline.
-  - The dedicated `DNA Helix` WebGL renderer builds each backbone from six fine luminous filaments and each rung from three, with per-band energy and rise driving their independent motion and brightness. It uses the same eight-stop palette as Aurora and preserves hue through highlight compression capped at 0.88 RGB and 0.84 alpha.
+  - Selects `Wave`, `Spectrum`, `Circle`, `Peaks`, `Aurora`, `Starfield`, `DNA Helix`, `Flowing ink`, or `VU meters`. DNA Helix displays one upright double helix centered in the player. Bass opens the strands, treble lights drifting particles, and attacks send waves outward as the history rises.
+  - The `DNA Helix` shader adapts Aurora’s folds and eight-stop palette to horizontal fibers. It interpolates 32 snapshots of eight bands, controls the outline separately and limits RGB to 0.88 and alpha to 0.84. Canvas 2D retains the central helix and sound-reactive fibers.
   - `Peaks` closes layered frequency ridges toward the bottom edge. `Aurora` uses a dedicated Three.js/WebGL2 shader to interpolate five low-to-high frequency bands across a continuous color-and-energy map, combining a luminous winding ridge, translucent curtain light, fine filaments, two-axis color gradients, and restrained bloom. It falls back to Canvas 2D when WebGL initialization fails.
   - `Starfield` uses a dedicated Three.js/WebGL2 shader to radiate five depth layers from a vanishing point, combining long tapered trails, central dust, colored halos, a restrained core flare, and expanding shockwave rings. Frequency buckets are scattered over 32 angular sectors in `1,33,65,2,34,66…` order so adjacent spectral data cannot collect in one screen region. Smoothed sector energy controls trail count, length, width, and luminance; positive spectral change briefly boosts trail density, the core, shockwaves, and bloom. Bass also controls acceleration, mids control haze, and treble controls fine stars and twinkle. It falls back to Canvas 2D when WebGL initialization fails.
   - `Spectrum` is the default when no saved mode exists.
@@ -191,6 +199,7 @@ Desktop Player mode buttons and tabs:
   - Play button on the current row toggles playback; play button on another row
     switches to that queued track.
 - Player mode lyrics panel:
+  - Highlight the current line of a sidecar LRC or embedded timed lyrics. An optional setting adjusts colors and poses using lyrics sentiment.
   - Appears only when loaded lyrics for the current track are non-empty.
   - Lyrics are loaded when Player mode opens and whenever the current track
     changes while Player mode remains open.
@@ -436,7 +445,7 @@ Remote browser control:
   absent indexes, and unavailable lexicons do not panic.
 - Serve media files with HTTP byte-range support for stream clients.
 - Restrict `/api/media` to canonical audio and image files inside the configured library root.
-- Deny non-local HTTP access unless LAN access is explicitly enabled.
+- Private mode rejects non-local HTTP access. Guests mode only serves a live party page, its assets and token-authorized song search and queue additions.
 - Reject browser requests from untrusted cross-site origins before routing local or LAN APIs.
 - Reject request bodies larger than 1 MiB before buffering them in the local server.
 
@@ -462,8 +471,7 @@ TV/Fire TV support:
   server.
 - Remote HTTP state, queued player commands, display devices, and TV player
   events are in-memory for the current app process.
-- Non-local HTTP clients receive `403 remote access is private` until LAN access
-  is enabled.
+- In Private mode, non-local HTTP clients receive `403 remote access is private`.
 - LAN access requires a discoverable LAN IPv4 address.
 - MCP settings and `/mcp` are local-only.
 - Public tunnel support is development-only and depends on the dev server
@@ -529,6 +537,8 @@ Mock browser controls and visualizer:
 
 ### Browser Backend Mode
 
+With LAN access enabled, `/remote` controls desktop playback from a phone. Invited guests can search and append tracks to the desktop queue via `/party`. See [Playback across devices](../docs/device-upgrades.md).
+
 Run the desktop local server first, then open the served app from the desktop
 server, normally `http://127.0.0.1:1422/` locally or the LAN URL after enabling
 LAN access.
@@ -581,6 +591,9 @@ Browser backend buttons and timing:
 ## Fire TV App
 
 ### What It Can Do
+
+- Transfer playback position and queue in either direction between desktop and TV. The sender pauses after the receiving device confirms the transfer.
+- Play saved playlists and mood mixes, toggle favorites and highlight the current line of embedded timed lyrics.
 
 Native shell:
 
@@ -671,14 +684,14 @@ Fire TV Player tab buttons and panels:
 - Rewind button seeks back 15 seconds.
 - Center play/pause button plays or pauses the WebView audio element.
 - Forward button seeks forward 15 seconds.
-- Previous adjacent-track button plays the previous track in the selected
-  collection, wrapping around.
-- Next adjacent-track button plays the next track in the selected collection,
+- Previous adjacent-track button plays the previous track in the active
+  queue, wrapping around.
+- Next adjacent-track button plays the next track in the active queue,
   wrapping around.
 - Queue side-panel tab shows up to 3 visible queue rows.
 - Lyrics side-panel tab is disabled when the current track has no lyric lines.
-- Selecting a queue row plays the matching track when it exists in the selected
-  collection; otherwise a `queue_select` TV client event is sent.
+- Selecting a queue row plays the item at that position in the active queue.
+  If the position is unavailable, the TV sends a `queue_select` event.
 - The memory strip shows native Android process memory when diagnostics are
   available.
 
@@ -757,7 +770,7 @@ Fire TV audio and analysis timing:
   desktop remains the source for library metadata and media stream URLs.
 - The current `/tv` direct-library flow polls HTTP; WebSocket support exists for
   initial session snapshots but is not the only source of TV state.
-- Fire TV does not edit tags, artwork, ratings, favorites, playlists, or library
+- Fire TV can change favorites. It does not edit tags, artwork, ratings, playlists, or library
   scan settings.
 - Fire TV does not scan folders or persist the desktop library.
 - Fire TV locale choices are currently English and Japanese only.
@@ -823,7 +836,7 @@ app still satisfies the relevant platform items below.
 - `/api/app_status` returns the ready marker.
 - `/api/local-dev-access` is local-only for writes and returns LAN URL details
   when enabled.
-- Non-local requests are rejected while LAN access is disabled.
+- Non-local requests are rejected in Private mode. Guests mode keeps normal playback, media and library endpoints private.
 - `/api/library_snapshot` returns the current snapshot and respects `libraryId`.
 - `/api/tv/libraries` returns the current library summary or an empty list when
   no library is scanned.

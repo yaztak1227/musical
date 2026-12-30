@@ -3,14 +3,18 @@ import { flushSync } from "react-dom";
 import { AlbumBrowser } from "../components/AlbumBrowser";
 import { ArtworkCandidateDialog } from "../components/ArtworkCandidateDialog";
 import { LibrarySettingsDialog } from "../components/LibrarySettingsDialog";
+import { Discovery } from "../features/discovery/Discovery";
+import { LibraryTools } from "../features/library/presentation/LibraryTools";
 import { LibrarySidebar } from "../components/LibrarySidebar";
 import { PlayerBar } from "../components/PlayerBar";
 import { PlayerVisualizerLoadingOverlay } from "../components/PlayerVisualizerLoadingOverlay";
 import { SelectedAlbumPanel } from "../components/SelectedAlbumPanel";
 import { SelectedPlaylistPanel } from "../components/SelectedPlaylistPanel";
+import { PlaylistRecovery } from "../features/library/presentation/PlaylistRecovery";
 import { TrackDetailDialog } from "../components/TrackDetailDialog";
 import { useLibraryController } from "../features/library/presentation/useLibraryController";
 import { usePlaybackController } from "../features/playback/presentation/usePlaybackController";
+import { useMiniPlayer } from "../features/playback/presentation/useMiniPlayer";
 import { useRemoteAudioAnalysis } from "../features/remote-player/presentation/useRemoteAudioAnalysis";
 import { useRemotePlayerSync } from "../features/remote-player/presentation/useRemotePlayerSync";
 import { useTagEditingController } from "../features/tag-editing/presentation/useTagEditingController";
@@ -55,12 +59,12 @@ function PlayerExperience({
   const [playerVisualizerModule, setPlayerVisualizerModule] = useState<PlayerVisualizerOverlayModule | null>(
     () => loadedPlayerVisualizerOverlayModule,
   );
-  const deferredMountFrameRef = useRef<number[]>([]);
+  const deferredMountRef = useRef<(() => void) | null>(null);
   const LoadedPlayerVisualizerOverlay = playerVisualizerModule?.PlayerVisualizerOverlay;
 
   function cancelDeferredVisualizerMount() {
-    deferredMountFrameRef.current.forEach((frame) => window.cancelAnimationFrame(frame));
-    deferredMountFrameRef.current = [];
+    deferredMountRef.current?.();
+    deferredMountRef.current = null;
   }
 
   function preparePlayerVisualizerView() {
@@ -83,14 +87,20 @@ function PlayerExperience({
     });
     if (!preloadedModule) preparePlayerVisualizerView();
 
-    const firstFrame = window.requestAnimationFrame(() => {
-      const secondFrame = window.requestAnimationFrame(() => {
-        deferredMountFrameRef.current = [];
-        flushSync(() => setShouldMountVisualizer(true));
-      });
-      deferredMountFrameRef.current = [secondFrame];
+    // A background WebView can suspend animation frames indefinitely.
+    // Keep the immediate loading shell and race the second frame with a timer.
+    function mount() {
+      cancelDeferredVisualizerMount();
+      flushSync(() => setShouldMountVisualizer(true));
+    }
+    let frame = window.requestAnimationFrame(() => {
+      frame = window.requestAnimationFrame(mount);
     });
-    deferredMountFrameRef.current = [firstFrame];
+    const timeout = window.setTimeout(mount, 250);
+    deferredMountRef.current = () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timeout);
+    };
   }
 
   function closePlayerVisualizer() {
@@ -143,6 +153,7 @@ type AppShellProps = {
 };
 
 export function AppShell({ controller }: AppShellProps) {
+  const miniPlayer = useMiniPlayer();
   const {
     albumListMode,
     albumPanelDragStartRef,
@@ -168,7 +179,6 @@ export function AppShell({ controller }: AppShellProps) {
     cancelAlbumTagEditing,
     changeLibrarySidebarSectionOpen,
     changeMcpEnabled,
-    changePlaying,
     changeShuffle,
     changeTrackDetailTab,
     chooseArtwork,
@@ -316,6 +326,26 @@ export function AppShell({ controller }: AppShellProps) {
     trackTagMessage,
     updateInfo,
   } = controller;
+  const {
+    changeSleepTimer,
+    changeScheduledVolume,
+    currentTrackIndex,
+    enqueueTrackIds,
+    handlePlaybackFailure,
+    getScheduledDuration,
+    getScheduledPosition,
+    initialPlaybackVolume,
+    isScheduledPlayback,
+    moveQueuedTrack,
+    playbackGain,
+    playbackOptions,
+    primaryAudioRef,
+    removeQueuedTrack,
+    secondaryAudioRef,
+    seekScheduledPlayback,
+    setPlaybackOptions,
+    sleepTimer,
+  } = controller;
   const albumPanelGesture = useAlbumPanelGesture({
     onAlbumPanelPointerCancel: (event) => {
       if (event.pointerType === "touch") return;
@@ -423,7 +453,15 @@ export function AppShell({ controller }: AppShellProps) {
   const playback = usePlaybackController({
     playerBarProps: {
       audioRef,
+      primaryAudioRef,
+      secondaryAudioRef,
       currentTrack,
+      currentTrackIndex,
+      initialVolume: initialPlaybackVolume,
+      getScheduledDuration,
+      getScheduledPosition,
+      isScheduledPlayback,
+      isMiniPlayer: miniPlayer.isMiniPlayer,
       isPlaying,
       isRemoteSynced: isBrowserBackendRuntime,
       isShuffle,
@@ -431,8 +469,12 @@ export function AppShell({ controller }: AppShellProps) {
       onCycleRepeat: cycleRepeatMode,
       onEnded: handleTrackEnded,
       onNextTrack: () => playNextTrack(),
-      onPlaybackError: setPlaybackError,
-      onPlayingChange: changePlaying,
+      onPlaybackError: handlePlaybackFailure,
+      onPlaybackOptionsChange: setPlaybackOptions,
+      onPlayQueueTrack: playQueuedTrack,
+      onMoveQueueTrack: moveQueuedTrack,
+      onRemoveQueueTrack: removeQueuedTrack,
+      onSaveQueue: controller.saveTrackIdsAsPlaylist,
       onPreviousTrack: playPreviousTrack,
       onSeek: seekTo,
       onSelectCurrentSource: () => {
@@ -444,13 +486,20 @@ export function AppShell({ controller }: AppShellProps) {
       },
       onShuffleChange: changeShuffle,
       onTogglePlayback: togglePlayback,
+      onToggleMiniPlayer: () => void miniPlayer.toggleMiniPlayer().catch((error: unknown) => setPlaybackError(String(error))),
+      onSleepTimerChange: changeSleepTimer,
+      onScheduledSeek: seekScheduledPlayback,
+      onScheduledVolumeChange: changeScheduledVolume,
       onVolumeChange: setVolume,
       playbackError,
+      playbackGain,
+      playbackOptions,
       playbackSource,
       queueLength: queue.length,
       queueTracks: queue,
       ref: playerBarRef,
       repeatMode,
+      sleepTimer,
       t,
     },
   });
@@ -474,6 +523,7 @@ export function AppShell({ controller }: AppShellProps) {
       onAddTrackToPlaylist: (track, playlist) => void addTrackToSelectedPlaylist(track, playlist),
       onAddTracksToPlaylist: (tracks, playlist) => void addTracksToSelectedPlaylist(tracks, playlist),
       onPlayTrack: playTrack,
+      onEnqueueTrack: (track, placement) => enqueueTrackIds([track.id], placement),
       onSaveAlbumTags: () => void saveAlbumTags(),
       onSelectTrack: selectTrack,
       onStartAlbumTagEditing: startAlbumTagEditing,
@@ -522,17 +572,37 @@ export function AppShell({ controller }: AppShellProps) {
           "app-shell",
           isSidebarCollapsed ? "sidebar-collapsed" : "",
           isAlbumPanelCollapsed ? "album-panel-collapsed" : "",
+          miniPlayer.isMiniPlayer ? "mini-player-shell" : "",
         ]
           .filter(Boolean)
           .join(" ")}
       >
-        <audio ref={audioRef} preload="metadata" />
-        <LibrarySidebar {...library.librarySidebarProps} />
+        <audio ref={primaryAudioRef} preload="metadata" />
+        {isTauriRuntime && !isMockDataRuntime ? <audio ref={secondaryAudioRef} preload="auto" /> : null}
+        <LibrarySidebar
+          {...library.librarySidebarProps}
+          tools={isTauriRuntime || isMockDataRuntime ? (
+            <>
+              <Discovery key={`discovery:${controller.analysisLibraryPath}`} controller={controller} />
+              {isTauriRuntime && !isMockDataRuntime ? <PlaylistRecovery onRefresh={controller.refreshLibrary} t={t} /> : null}
+              <LibraryTools
+                key={`library-tools:${controller.analysisLibraryPath}`}
+                albums={controller.albums}
+                playlists={playlists}
+                libraryPath={controller.analysisLibraryPath}
+                t={t}
+                onRefresh={controller.refreshLibrary}
+                onPlay={controller.playTrackIds}
+              />
+            </>
+          ) : null}
+        />
 
         <AlbumBrowser {...library.albumBrowserProps} />
 
         {selectedPlaylist ? (
           <SelectedPlaylistPanel
+            activeTrackIndex={!isShuffle && playbackSource?.type === "playlist" && playbackSource.playlist.id === selectedPlaylist.id ? currentTrackIndex : null}
             albumPanelRef={albumPanelRef}
             currentTrack={currentTrack}
             isAlbumPanelCollapsed={isAlbumPanelCollapsed}
@@ -542,6 +612,7 @@ export function AppShell({ controller }: AppShellProps) {
             onOpenAddTracks={openPlaylistAddTracks}
             onOpenTrackDetail={openTrackDetail}
             onOpenTrackLyrics={openTrackLyrics}
+            onEnqueueTrack={(track, placement) => enqueueTrackIds([track.id], placement)}
             onChooseArtwork={choosePlaylistArtwork}
             onPlayPlaylistTrack={playPlaylistTrack}
             onPlayPlaylist={playPlaylist}
@@ -570,6 +641,7 @@ export function AppShell({ controller }: AppShellProps) {
         <PlayerExperience
           playerBarProps={playback.playerBarProps}
           visualizerProps={{
+            playerClock: playerBarRef,
             audioRef,
             audioAnalysisPacketRef: remoteAudioAnalysis.audioAnalysisPacketRef,
             currentAlbum: playbackAlbum,

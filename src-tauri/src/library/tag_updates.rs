@@ -23,6 +23,7 @@ pub fn update_album_tags(
     app: &AppHandle,
     request: AlbumTagUpdateRequest,
 ) -> Result<AlbumTagUpdateResult, String> {
+    let _file_guard = super::management::lock_file_updates()?;
     let album_title = request.album_title.trim();
     if album_title.is_empty() {
         return Err("library.error.emptyAlbumTitle".to_owned());
@@ -54,7 +55,7 @@ pub fn update_album_tags(
             request.year,
             genre,
         ) {
-            Ok(()) => updated_paths.push(file_path),
+            Ok(missing_core_tags) => updated_paths.push((file_path, missing_core_tags)),
             Err(reason) => failed_files.push(TagWriteFailure { file_path, reason }),
         }
     }
@@ -90,6 +91,7 @@ pub fn update_track_tags(
     app: &AppHandle,
     request: TrackTagUpdateRequest,
 ) -> Result<TrackTagUpdateResult, String> {
+    let _file_guard = super::management::lock_file_updates()?;
     let title = request.title.trim();
     if title.is_empty() {
         return Err("library.error.emptyTrackTitle".to_owned());
@@ -140,6 +142,7 @@ pub fn update_track_artwork(
     app: &AppHandle,
     request: TrackArtworkUpdateRequest,
 ) -> Result<TrackArtworkUpdateResult, String> {
+    let _file_guard = super::management::lock_file_updates()?;
     let artwork_source_path = request.artwork_path.trim();
     if artwork_source_path.is_empty() {
         return Err("library.error.emptyArtworkPath".to_owned());
@@ -184,6 +187,7 @@ pub fn update_album_artwork(
     app: &AppHandle,
     request: AlbumArtworkUpdateRequest,
 ) -> Result<AlbumArtworkUpdateResult, String> {
+    let _file_guard = super::management::lock_file_updates()?;
     let artwork_source_path = request.artwork_path.trim();
     if artwork_source_path.is_empty() {
         return Err("library.error.emptyArtworkPath".to_owned());
@@ -370,7 +374,7 @@ fn write_album_tags_to_file(
     artist: &str,
     year: Option<i64>,
     genre: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let path = Path::new(file_path);
     let mut tagged_file = read_from_path(path).map_err(to_error_string)?;
     let tag_type = tagged_file.primary_tag_type();
@@ -416,9 +420,183 @@ fn write_album_tags_to_file(
         tag.set_genre(genre.to_owned());
     }
 
+    let missing_core_tags = artist.is_empty() || super::clean_tag_text(tag.title()).is_none();
+    tagged_file
+        .save_to_path(path, WriteOptions::default())
+        .map_err(to_error_string)?;
+    Ok(missing_core_tags)
+}
+
+pub(super) fn apply_bulk_tag_patch(
+    file_path: &str,
+    patch: &super::management::BulkTagPatch,
+) -> Result<(), String> {
+    let path = Path::new(file_path);
+    let mut tagged_file = read_from_path(path).map_err(to_error_string)?;
+    if tagged_file.primary_tag().is_none() {
+        let tag_type = tagged_file.primary_tag_type();
+        let mut tag = tagged_file
+            .first_tag()
+            .cloned()
+            .unwrap_or_else(|| Tag::new(tag_type));
+        tag.re_map(tag_type);
+        tagged_file.insert_tag(tag);
+    }
+    let tag = tagged_file
+        .primary_tag_mut()
+        .ok_or_else(|| "No writable tag is available for this file".to_owned())?;
+    if let Some(artist) = patch.artist.as_deref() {
+        tag.set_artist(artist.trim().to_owned());
+    }
+    if let Some(album_title) = patch.album_title.as_deref() {
+        tag.set_album(album_title.trim().to_owned());
+    }
+    if let Some(genre) = patch.genre.as_deref() {
+        tag.set_genre(genre.trim().to_owned());
+    }
+    if let Some(year) = patch.year.and_then(valid_year) {
+        tag.set_date(Timestamp {
+            year,
+            ..Default::default()
+        });
+    }
     tagged_file
         .save_to_path(path, WriteOptions::default())
         .map_err(to_error_string)
+}
+
+pub(super) fn read_bulk_tag_values(
+    file_path: &str,
+) -> Result<super::management::BulkTagValues, String> {
+    let tagged_file = read_from_path(Path::new(file_path)).map_err(to_error_string)?;
+    let tag = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag());
+    Ok(super::management::BulkTagValues {
+        artist: tag.and_then(|tag| tag.artist().map(|value| value.into_owned())),
+        album_title: tag.and_then(|tag| tag.album().map(|value| value.into_owned())),
+        genre: tag.and_then(|tag| tag.genre().map(|value| value.into_owned())),
+        recording_date: tag
+            .and_then(|tag| tag.get_string(ItemKey::RecordingDate).map(str::to_owned)),
+        year_text: tag.and_then(|tag| tag.get_string(ItemKey::Year).map(str::to_owned)),
+    })
+}
+
+pub(super) fn projected_bulk_tag_values(
+    mut values: super::management::BulkTagValues,
+    patch: &super::management::BulkTagPatch,
+) -> super::management::BulkTagValues {
+    if let Some(artist) = &patch.artist {
+        values.artist = Some(artist.trim().to_owned());
+    }
+    if let Some(album_title) = &patch.album_title {
+        values.album_title = Some(album_title.trim().to_owned());
+    }
+    if let Some(genre) = &patch.genre {
+        values.genre = Some(genre.trim().to_owned());
+    }
+    if let Some(year) = patch.year {
+        values.recording_date = Some(year.to_string());
+        values.year_text = None;
+    }
+    values
+}
+
+fn restore_tag_values(
+    tag: &mut Tag,
+    before: &super::management::BulkTagValues,
+    after: &super::management::BulkTagValues,
+) {
+    if before.artist != after.artist {
+        if let Some(value) = &before.artist {
+            tag.set_artist(value.clone());
+        } else {
+            tag.remove_artist();
+        }
+    }
+    if before.album_title != after.album_title {
+        if let Some(value) = &before.album_title {
+            tag.set_album(value.clone());
+        } else {
+            tag.remove_album();
+        }
+    }
+    if before.genre != after.genre {
+        if let Some(value) = &before.genre {
+            tag.set_genre(value.clone());
+        } else {
+            tag.remove_genre();
+        }
+    }
+    if before.recording_date != after.recording_date || before.year_text != after.year_text {
+        tag.remove_date();
+        if let Some(value) = &before.recording_date {
+            tag.insert_text(ItemKey::RecordingDate, value.clone());
+        }
+        if let Some(value) = &before.year_text {
+            tag.insert_text(ItemKey::Year, value.clone());
+        }
+    }
+}
+
+pub(super) fn undo_bulk_tag_patch(
+    file_path: &str,
+    before: &super::management::BulkTagValues,
+    after: &super::management::BulkTagValues,
+) -> Result<(), String> {
+    let path = Path::new(file_path);
+    let current = read_bulk_tag_values(file_path)?;
+    if current != *after {
+        return Err("libraryExtra.tagsChanged".to_owned());
+    }
+    let mut tagged_file = read_from_path(path).map_err(to_error_string)?;
+    let tag = tagged_file
+        .primary_tag_mut()
+        .ok_or_else(|| "libraryExtra.tagsChanged".to_owned())?;
+    restore_tag_values(tag, before, after);
+    tagged_file
+        .save_to_path(path, WriteOptions::default())
+        .map_err(to_error_string)
+}
+
+#[cfg(test)]
+mod bulk_undo_tests {
+    use super::{projected_bulk_tag_values, restore_tag_values, ItemKey, Tag};
+    use crate::library::management::{BulkTagPatch, BulkTagValues};
+    use lofty::tag::{Accessor, TagType};
+
+    #[test]
+    fn restores_empty_and_full_original_fields() {
+        let before = BulkTagValues {
+            artist: None,
+            album_title: Some("Old album".to_owned()),
+            genre: Some("Jazz".to_owned()),
+            recording_date: Some("2020-05-01".to_owned()),
+            year_text: None,
+        };
+        let after = projected_bulk_tag_values(
+            before.clone(),
+            &BulkTagPatch {
+                artist: Some("New artist".to_owned()),
+                album_title: Some("New album".to_owned()),
+                genre: Some("Rock".to_owned()),
+                year: Some(2025),
+            },
+        );
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_artist(after.artist.clone().unwrap());
+        tag.set_album(after.album_title.clone().unwrap());
+        tag.set_genre(after.genre.clone().unwrap());
+        tag.insert_text(
+            ItemKey::RecordingDate,
+            after.recording_date.clone().unwrap(),
+        );
+        restore_tag_values(&mut tag, &before, &after);
+        assert!(tag.artist().is_none());
+        assert_eq!(tag.album().as_deref(), Some("Old album"));
+        assert_eq!(tag.genre().as_deref(), Some("Jazz"));
+        assert_eq!(tag.get_string(ItemKey::RecordingDate), Some("2020-05-01"));
+    }
 }
 
 fn write_track_tags_to_file(
@@ -510,7 +688,7 @@ pub(super) fn write_track_artwork_to_file(file_path: &str, picture: Picture) -> 
 pub(super) fn persist_album_tag_update(
     connection: &mut Connection,
     existing_album: &ExistingAlbum,
-    updated_paths: &[String],
+    updated_paths: &[(String, bool)],
     album_title: &str,
     album_artist: &str,
     artist: &str,
@@ -518,6 +696,7 @@ pub(super) fn persist_album_tag_update(
     genre: &str,
 ) -> Result<String, String> {
     let transaction = connection.transaction().map_err(to_error_string)?;
+    let catalog_available = super::management::has_catalog(&transaction)?;
     let display_album_artist = if album_artist.is_empty() {
         existing_album.artist.as_str()
     } else {
@@ -554,13 +733,22 @@ pub(super) fn persist_album_tag_update(
         )
         .map_err(to_error_string)?;
 
-    for file_path in updated_paths {
+    for (file_path, missing_core_tags) in updated_paths {
         transaction
             .execute(
                 "UPDATE tracks SET album_group_key = ?1, artist = ?2 WHERE file_path = ?3",
                 params![next_album_key, next_track_artist, file_path],
             )
             .map_err(to_error_string)?;
+        if catalog_available {
+            transaction
+                .execute(
+                    "UPDATE track_catalog SET year = ?1, genre = ?2, missing_core_tags = ?3
+                     WHERE uuid = (SELECT uuid FROM tracks WHERE file_path = ?4)",
+                    params![year, next_genre, missing_core_tags, file_path],
+                )
+                .map_err(to_error_string)?;
+        }
     }
 
     let remaining_source_tracks = transaction
@@ -597,6 +785,20 @@ fn persist_track_tag_update(
     let next_artist = (!artist.is_empty()).then_some(artist);
     let next_genre = (!genre.is_empty()).then_some(genre);
     let next_year_label = request.year.map(|value| value.to_string());
+    if super::management::has_catalog(&transaction)? {
+        transaction
+            .execute(
+                "UPDATE track_catalog SET year = ?1, genre = ?2, missing_core_tags = ?3
+                 WHERE uuid = ?4",
+                params![
+                    request.year,
+                    next_genre,
+                    artist.is_empty(),
+                    existing_track.uuid
+                ],
+            )
+            .map_err(to_error_string)?;
+    }
 
     transaction
         .execute(

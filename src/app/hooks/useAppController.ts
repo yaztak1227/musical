@@ -65,7 +65,6 @@ import {
   getInitialAlbumId,
   getInitialTrack,
   getNextRepeatMode,
-  getNextTrack,
   getStoredPlaybackPreferences,
   getToggledQueueTracks,
   isRepeatMode,
@@ -75,6 +74,15 @@ import {
   type PlaybackPreferences,
   type PlaybackResolutionState,
 } from "../../lib/playback";
+import { getActiveQueueIndex, insertQueueTracks, moveQueueTrack, type QueuePlacement } from "../../features/playback/domain/playbackQueue";
+import { getNextTrackIndex } from "../../features/playback/domain/playbackResolution";
+import {
+  getPlaybackOptions,
+  getPlaybackSession,
+  restorePlaybackSession,
+  storePlaybackOptions,
+  storePlaybackSession,
+} from "../../features/playback/infrastructure/playbackStorage";
 import { getHeapUsageMb, logRenderDiagnostic } from "../../lib/renderDiagnostics";
 import { makeTrackTagDraft } from "../../lib/trackTagDraftUtils";
 import { useRemoteAccess } from "../../lib/useRemoteAccess";
@@ -111,6 +119,7 @@ import {
   addTracksToPlaylist,
   addTrackToPlaylist,
   createPlaylist,
+  createPlaylistWithTracks,
   deletePlaylist,
   loadLibrarySnapshot,
   loadPlaylist,
@@ -123,11 +132,15 @@ import {
 } from "../../features/library/infrastructure/tauriLibraryRepository";
 import {
   loadTrackAudioSource,
+  loadPlaybackGain,
+  readGaplessTrackAudio,
   pauseHtmlAudio,
   playHtmlAudio,
   releaseTrackAudioSource,
 } from "../../features/playback/infrastructure/htmlAudioPlayer";
 import { updateMediaSessionMetadata } from "../../features/playback/infrastructure/mediaSessionAdapter";
+import { GaplessAudioPlayer, type DecodedTrack } from "../../features/playback/infrastructure/gaplessAudioPlayer";
+import { useListeningHistoryRecorder } from "../../features/playback/presentation/useListeningHistoryRecorder";
 import {
   getRemotePlayerCommands,
   getRemotePlayerState,
@@ -173,8 +186,20 @@ import {
   parseOptionalYear,
 } from "../../features/tag-editing/domain/tagValidation";
 
+type SleepTimer = { type: "time"; deadline: number; minutes: number } | { type: "album"; albumId: EntityId };
+
 export function useAppController() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const primaryAudioRef = useRef<HTMLAudioElement | null>(null);
+  const secondaryAudioRef = useRef<HTMLAudioElement | null>(null);
+  const preparedAudioRef = useRef<{ audio: HTMLAudioElement; sourceKey: string } | null>(null);
+  const promotedAudioRef = useRef<{ audio: HTMLAudioElement; sourceKey: string } | null>(null);
+  const playbackGainsRef = useRef(new Map<string, number>());
+  const [, updatePlaybackGains] = useState(0);
+  const gaplessPlayerRef = useRef<GaplessAudioPlayer | null>(null);
+  const scheduledPathRef = useRef<string | null>(null);
+  const decodedTracksRef = useRef(new Map<string, DecodedTrack | null>());
+  const [gaplessRevision, updateGaplessRevision] = useState(0);
   const playbackSourceGenerationRef = useRef(0);
   const playbackRequestGenerationRef = useRef(0);
   const playerBarRef = useRef<PlayerBarHandle | null>(null);
@@ -199,7 +224,20 @@ export function useAppController() {
   }, [locale]);
   const [query, setQuery] = useState("");
   const storedPlaybackPreferences = useMemo(() => getStoredPlaybackPreferences(), []);
+  const savedPlaybackSession = useMemo(() => isBrowserBackendRuntime ? null : getPlaybackSession(), []);
+  const mockPlaybackSession = useMemo(() => hasRealBackend ? null : restorePlaybackSession(savedPlaybackSession, mockAlbums, []), [savedPlaybackSession]);
+  const playbackSessionReadyRef = useRef(!hasRealBackend);
+  const didRequestStartupLibraryRef = useRef(false);
+  const pendingPlaybackPositionRef = useRef<{ trackId: EntityId; seconds: number } | null>(
+    mockPlaybackSession?.track ? { trackId: mockPlaybackSession.track.id, seconds: mockPlaybackSession.position } : null,
+  );
+  const failedPlaybackIndicesRef = useRef(new Set<number>());
+  const [playbackOptions, setPlaybackOptions] = useState(getPlaybackOptions);
+  const [sleepTimer, storeSleepTimer] = useState<SleepTimer | null>(null);
+  const sleepTimerRef = useRef<SleepTimer | null>(null);
   const [libraryPath, setLibraryPath] = useState("");
+  const [analysisLibraryPath, setAnalysisLibraryPath] = useState("");
+  const [libraryRevision, setLibraryRevision] = useState(0);
   const [libraryInfo, setLibraryInfo] = useState<I18nMessage | null>(
     hasRealBackend ? { key: "status.noLibraryScanned" } : { key: "status.webMockMode" },
   );
@@ -218,14 +256,19 @@ export function useAppController() {
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<EntityId | null>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<EntityId | null>(null);
   const [playbackAlbumId, setPlaybackAlbumId] = useState<EntityId | null>(() =>
-    hasRealBackend ? null : getInitialAlbumId(mockAlbums, storedPlaybackPreferences.playbackAlbumId),
+    hasRealBackend ? null : mockPlaybackSession
+      ? mockPlaybackSession.albumId
+      : getInitialAlbumId(mockAlbums, storedPlaybackPreferences.playbackAlbumId),
   );
   const [playbackPlaylistId, setPlaybackPlaylistId] = useState<EntityId | null>(null);
   const [currentTrack, setCurrentTrack] = useState<Track | null>(() =>
-    hasRealBackend ? null : getInitialTrack(mockAlbums, getInitialAlbumId(mockAlbums, storedPlaybackPreferences.playbackAlbumId)),
+    hasRealBackend ? null : mockPlaybackSession
+      ? mockPlaybackSession.track
+      : getInitialTrack(mockAlbums, getInitialAlbumId(mockAlbums, storedPlaybackPreferences.playbackAlbumId)),
   );
-  const [playbackQueueTrackIds, setPlaybackQueueTrackIds] = useState<EntityId[]>(() => {
+  const [playbackQueueTrackIds, storeQueueTrackIds] = useState<EntityId[]>(() => {
     if (hasRealBackend) return [];
+    if (mockPlaybackSession) return mockPlaybackSession.queueTrackIds;
     const initialAlbumId = getInitialAlbumId(mockAlbums, storedPlaybackPreferences.playbackAlbumId);
     const initialAlbum = mockAlbums.find((album) => album.id === initialAlbumId);
     const initialTrack = getInitialTrack(mockAlbums, initialAlbumId);
@@ -233,8 +276,15 @@ export function useAppController() {
       ? getAlbumQueueTracks(initialAlbum, storedPlaybackPreferences.isShuffle, initialTrack).map((track) => track.id)
       : [];
   });
+  const playbackQueueTrackIdsRef = useRef(playbackQueueTrackIds);
+  const customQueueOrderRef = useRef<EntityId[] | null>(mockPlaybackSession?.queueTrackIds ?? null);
+  const [queueIndexHint, setQueueIndexHint] = useState<number | null>(mockPlaybackSession?.currentIndex ?? null);
+  const queueIndexHintRef = useRef(queueIndexHint);
+  const explicitlyEmptyQueueRef = useRef(mockPlaybackSession?.queueTrackIds.length === 0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [listeningEpisodeVersion, setListeningEpisodeVersion] = useState(0);
   const [audioSourceKey, setAudioSourceKey] = useState<string | null>(null);
+  const [audioReloadRequest, reloadAudioSource] = useState(0);
   const [isScanning, setIsScanning] = useState(false);
   const [isShuffle, setIsShuffle] = useState(storedPlaybackPreferences.isShuffle);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>(storedPlaybackPreferences.repeatMode);
@@ -262,6 +312,7 @@ export function useAppController() {
   const [detailTrackId, setDetailTrackId] = useState<EntityId | null>(null);
   const [trackDetailTab, setTrackDetailTab] = useState<"info" | "lyrics" | "artwork">("info");
   const [trackLyricsById, setTrackLyricsById] = useState<Record<string, string | null>>({});
+  const lyricsGeneration = useRef(0);
   const [trackTagDraft, setTrackTagDraft] = useState<TrackTagDraft>(() => makeTrackTagDraft(null, mockAlbums[0] ?? null));
   const [editingTrackTag, setEditingTrackTag] = useState<keyof TrackTagDraft | null>(null);
   const [isSavingTrackTags, setIsSavingTrackTags] = useState(false);
@@ -284,6 +335,61 @@ export function useAppController() {
   const [isSavingPlaylistArtwork, setIsSavingPlaylistArtwork] = useState(false);
   const remoteAccess = useRemoteAccess();
   renderCountRef.current += 1;
+  useListeningHistoryRecorder(
+    currentTrack?.id ?? null,
+    libraryPath,
+    isPlaying,
+    listeningEpisodeVersion,
+    () => playerBarRef.current?.getCurrentTime() ?? 0,
+  );
+
+  function setPlaybackQueueTrackIds(trackIds: EntityId[], currentIndex: number | null = null, preserveCustomOrder = false) {
+    playbackQueueTrackIdsRef.current = trackIds;
+    queueIndexHintRef.current = currentIndex;
+    explicitlyEmptyQueueRef.current = trackIds.length === 0;
+    if (!preserveCustomOrder) customQueueOrderRef.current = null;
+    storeQueueTrackIds(trackIds);
+    setQueueIndexHint(currentIndex);
+  }
+
+  function setEditedQueue(trackIds: EntityId[], currentIndex: number) {
+    customQueueOrderRef.current = trackIds;
+    setPlaybackQueueTrackIds(trackIds, currentIndex, true);
+  }
+
+  function setSleepTimer(timer: SleepTimer | null) {
+    sleepTimerRef.current = timer;
+    storeSleepTimer(timer);
+  }
+
+  useEffect(() => {
+    storePlaybackOptions(playbackOptions);
+  }, [playbackOptions]);
+
+  useEffect(() => {
+    if (!isTauriRuntime || !playbackOptions.preloadNext || typeof AudioContext === "undefined") return;
+    const prime = () => {
+      try {
+        gaplessPlayerRef.current ??= new GaplessAudioPlayer(new AudioContext());
+        gaplessPlayerRef.current.prime();
+      } catch {
+        // The preloaded HTML player can handle the same queue.
+      }
+    };
+    window.addEventListener("pointerdown", prime, { capture: true });
+    window.addEventListener("keydown", prime, { capture: true });
+    return () => {
+      window.removeEventListener("pointerdown", prime, { capture: true });
+      window.removeEventListener("keydown", prime, { capture: true });
+    };
+  }, [playbackOptions.preloadNext]);
+
+  useEffect(() => () => {
+    gaplessPlayerRef.current?.dispose();
+    gaplessPlayerRef.current = null;
+    scheduledPathRef.current = null;
+    decodedTracksRef.current.clear();
+  }, []);
 
   useEffect(() => {
     document.documentElement.lang = locale;
@@ -338,7 +444,8 @@ export function useAppController() {
   }, [isShuffle, playbackAlbumId, repeatMode, selectedAlbumId]);
 
   useEffect(() => {
-    if (!hasRealBackend) return;
+    if (!hasRealBackend || didRequestStartupLibraryRef.current) return;
+    didRequestStartupLibraryRef.current = true;
     void refreshLibrary({ resetPlayback: true });
   }, []);
 
@@ -486,7 +593,8 @@ export function useAppController() {
       setPlaybackAlbumId(null);
       setPlaybackPlaylistId(null);
       setCurrentTrack(null);
-      setPlaybackQueueTrackIds([]);
+      storeQueueTrackIds([]);
+      playbackQueueTrackIdsRef.current = [];
       setIsPlaying(false);
       return;
     }
@@ -504,6 +612,8 @@ export function useAppController() {
       return;
     }
 
+    if (explicitlyEmptyQueueRef.current) return;
+
     setPlaybackAlbumId(selectedAlbum.id);
     setPlaybackPlaylistId(null);
     const nextTrack = selectedAlbum.tracks[0] ?? null;
@@ -512,6 +622,8 @@ export function useAppController() {
     setPlaybackQueueTrackIds(nextQueue.map((track) => track.id));
   }, [albums, currentTrack, isShuffle, playbackAlbumId, selectedAlbumId]);
 
+  const reportPlaybackFailure = useEffectEvent((message: string) => handlePlaybackFailure(message));
+
   useEffect(() => {
     const sourceGeneration = ++playbackSourceGenerationRef.current;
     ++playbackRequestGenerationRef.current;
@@ -519,19 +631,52 @@ export function useAppController() {
     playerBarRef.current?.resetPosition();
     setAudioSourceKey(null);
 
-    const audio = audioRef.current;
+    const prepared = promotedAudioRef.current ?? preparedAudioRef.current;
+    const usePrepared = prepared && prepared.sourceKey === currentTrack?.filePath && !prepared.audio.error;
+    const audio = usePrepared ? prepared.audio : audioRef.current ?? primaryAudioRef.current;
     if (!audio) return;
+    audioRef.current = audio;
+    audio.muted = false;
+    if (gaplessPlayerRef.current?.position(currentTrack?.filePath) == null) {
+      gaplessPlayerRef.current?.stop();
+      scheduledPathRef.current = null;
+    }
+    const sourceGain = playbackOptions.normalizeVolume && currentTrack?.filePath
+      ? playbackGainsRef.current.get(currentTrack.filePath) ?? 1
+      : 1;
+    audio.volume = (playerBarRef.current?.getVolume() ?? 0.85) * sourceGain;
+    promotedAudioRef.current = null;
+    if (usePrepared) preparedAudioRef.current = null;
+
+    function restorePosition() {
+      const pending = pendingPlaybackPositionRef.current;
+      if (!pending) return;
+      if (pending.trackId !== currentTrack?.id) {
+        pendingPlaybackPositionRef.current = null;
+        return;
+      }
+      playerBarRef.current?.seekTo(pending.seconds, "restore");
+      pendingPlaybackPositionRef.current = null;
+    }
+    if (usePrepared) {
+      restorePosition();
+      setAudioSourceKey(prepared.sourceKey);
+      return () => {
+        ++playbackRequestGenerationRef.current;
+        releaseTrackAudioSource(audio);
+      };
+    }
 
     let cancelled = false;
     void loadTrackAudioSource(audio, currentTrack, isTauriRuntime, () => !cancelled && sourceGeneration === playbackSourceGenerationRef.current)
       .then((nextAudioSourceKey) => {
         if (cancelled) return;
+        restorePosition();
         if (nextAudioSourceKey) setAudioSourceKey(nextAudioSourceKey);
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        setIsPlaying(false);
-        setPlaybackError(String(error));
+        reportPlaybackFailure(String(error));
       });
     clearAudioAnalysisPacket();
 
@@ -540,7 +685,7 @@ export function useAppController() {
       ++playbackRequestGenerationRef.current;
       releaseTrackAudioSource(audio);
     };
-  }, [currentTrack?.id, currentTrack?.filePath]);
+  }, [currentTrack?.id, currentTrack?.filePath, audioReloadRequest]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -552,17 +697,25 @@ export function useAppController() {
       return () => { ++playbackRequestGenerationRef.current; };
     }
 
+    const scheduled = gaplessPlayerRef.current;
+    const position = scheduled?.position(audioSourceKey);
+    if (position != null) {
+      if (isPlaying && playbackOptions.preloadNext) return;
+      scheduled?.stop();
+      scheduledPathRef.current = null;
+      playerBarRef.current?.seekTo(position, "scheduled-pause");
+    }
     if (isPlaying) {
       void playHtmlAudio(audio).catch((error: unknown) => {
-        if (requestGeneration !== playbackRequestGenerationRef.current) return;
-        setIsPlaying(false);
-        setPlaybackError(`${String(error)} / ${audio.currentSrc || audio.src}`);
+        if (requestGeneration !== playbackRequestGenerationRef.current
+          || gaplessPlayerRef.current?.position(audioSourceKey) != null) return;
+        reportPlaybackFailure(`${String(error)} / ${audio.currentSrc || audio.src}`);
       });
     } else {
       pauseHtmlAudio(audio);
     }
     return () => { ++playbackRequestGenerationRef.current; };
-  }, [audioSourceKey, isPlaying]);
+  }, [audioSourceKey, isPlaying, playbackOptions.preloadNext]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -570,11 +723,10 @@ export function useAppController() {
     const requestGeneration = playbackRequestGenerationRef.current;
 
     const timer = window.setInterval(() => {
-      if (!audio.paused || audio.ended) return;
+      if (!audio.paused || audio.ended || gaplessPlayerRef.current?.position(audioSourceKey) != null) return;
       void playHtmlAudio(audio).catch((error: unknown) => {
         if (requestGeneration !== playbackRequestGenerationRef.current) return;
-        setIsPlaying(false);
-        setPlaybackError(`${String(error)} / ${audio.currentSrc || audio.src}`);
+        reportPlaybackFailure(`${String(error)} / ${audio.currentSrc || audio.src}`);
       });
     }, 1000);
 
@@ -611,11 +763,191 @@ export function useAppController() {
     : playbackAlbum
       ? { type: "album", album: playbackAlbum }
       : null;
-  const playbackQueueTracks = playbackQueueTrackIds
-    .map((trackId) => albums.flatMap((album) => album.tracks).find((track) => track.id === trackId))
-    .filter((track): track is Track => Boolean(track));
-  const queue = playbackQueueTracks.length > 0 ? playbackQueueTracks : playbackAlbum?.tracks ?? [];
-  const currentTrackIndex = currentTrack ? queue.findIndex((track) => track.id === currentTrack.id) : -1;
+  const queue = useMemo(() => findTracksByIdsInLibrary(albums, playbackQueueTrackIds), [albums, playbackQueueTrackIds]);
+  const queueTrackIds = useMemo(() => queue.map((track) => track.id), [queue]);
+  const currentRawIndex = getActiveQueueIndex(playbackQueueTrackIds, currentTrack?.id ?? null, queueIndexHint);
+  const currentTrackIndex = currentRawIndex < 0 || queue.length === playbackQueueTrackIds.length
+    ? currentRawIndex
+    : queueTrackIds.includes(currentTrack?.id ?? "")
+      ? findTracksByIdsInLibrary(albums, playbackQueueTrackIds.slice(0, currentRawIndex)).length
+      : -1;
+  const nextPreloadIndex = getNextTrackIndex({ currentTrackIndex, queue, repeatMode });
+  const nextPreloadTrack = queue[nextPreloadIndex];
+  const frameAccurateNextTrack = repeatMode === "one"
+    || (isShuffle && nextPreloadIndex === 0)
+    || (sleepTimer?.type === "album" && (
+      nextPreloadIndex <= currentTrackIndex
+      || findAlbumByTrackIdInLibrary(albums, nextPreloadTrack?.id ?? null)?.id !== sleepTimer.albumId
+    ))
+    ? undefined : nextPreloadTrack;
+  const playbackGain = playbackOptions.normalizeVolume && currentTrack?.filePath
+    ? playbackGainsRef.current.get(currentTrack.filePath) ?? 1
+    : 1;
+  const nextPlaybackGain = playbackOptions.normalizeVolume && frameAccurateNextTrack?.filePath
+    ? playbackGainsRef.current.get(frameAccurateNextTrack.filePath) ?? 1
+    : 1;
+
+  const handleScheduledEnded = useEffectEvent((path: string) => {
+    if (path === currentTrack?.filePath) handleTrackEnded();
+  });
+  const currentAudioPath = currentTrack?.filePath;
+  const scheduledNextPath = frameAccurateNextTrack?.filePath;
+  const scheduledLength = frameAccurateNextTrack?.durationSeconds;
+
+  useEffect(() => {
+    if (!isTauriRuntime || !audioSourceKey) return;
+    const audio = audioRef.current;
+    const onReady = () => updateGaplessRevision((revision) => revision + 1);
+    audio?.addEventListener("playing", onReady);
+    return () => audio?.removeEventListener("playing", onReady);
+  }, [audioSourceKey]);
+
+  function getScheduledPosition() {
+    return gaplessPlayerRef.current?.position(currentAudioPath) ?? null;
+  }
+
+  function getScheduledDuration() {
+    return gaplessPlayerRef.current?.getDuration(currentAudioPath) ?? null;
+  }
+
+  function isScheduledPlayback() {
+    return scheduledPathRef.current !== null && scheduledPathRef.current === currentAudioPath;
+  }
+
+  function seekScheduledPlayback(time: number) {
+    gaplessPlayerRef.current?.seek(currentAudioPath, time);
+  }
+
+  function changeScheduledVolume(volume: number) {
+    gaplessPlayerRef.current?.changeVolume(volume * playbackGain, volume * nextPlaybackGain);
+  }
+
+  useEffect(() => {
+    const player = gaplessPlayerRef.current;
+    if (!player || !isPlaying || !playbackOptions.preloadNext || !currentAudioPath || !scheduledNextPath || scheduledNextPath === currentAudioPath) return;
+    const controller = new AbortController();
+    const decoded = decodedTracksRef.current;
+    for (const path of decoded.keys()) {
+      if (path !== currentAudioPath && path !== scheduledNextPath) decoded.delete(path);
+    }
+    const toDecode = [
+      { path: currentAudioPath, track: currentTrack },
+      { path: scheduledNextPath, track: frameAccurateNextTrack },
+    ];
+    for (const { path, track } of toDecode) {
+      if (!track || decoded.has(path)) continue;
+      void readGaplessTrackAudio(track)
+        .then((data) => data ? player.decode(path, data, controller.signal) : null)
+        .catch(() => null).then((track) => {
+        if (!controller.signal.aborted) {
+          decoded.set(path, track);
+          updateGaplessRevision((revision) => revision + 1);
+        }
+      });
+    }
+    return () => controller.abort();
+  }, [isPlaying, playbackOptions.preloadNext, currentAudioPath, currentTrack?.durationSeconds, scheduledNextPath, scheduledLength]);
+
+  useEffect(() => {
+    const player = gaplessPlayerRef.current;
+    const audio = audioRef.current;
+    if (!player || !audio || !isPlaying || !playbackOptions.preloadNext || !currentAudioPath) return;
+    const decoded = decodedTracksRef.current;
+    const current = decoded.get(currentAudioPath);
+    const next = scheduledNextPath && scheduledNextPath !== currentAudioPath ? decoded.get(scheduledNextPath) ?? null : null;
+    const volume = playerBarRef.current?.getVolume() ?? 0.85;
+    if (player.position(currentAudioPath) != null) {
+      scheduledPathRef.current = currentAudioPath;
+      player.changeVolume(volume * playbackGain, volume * nextPlaybackGain);
+      player.scheduleNext(next, volume * nextPlaybackGain);
+      pauseHtmlAudio(audio);
+      return;
+    }
+    player.stop();
+    scheduledPathRef.current = null;
+    if (current && next && audioSourceKey === currentAudioPath && audio.readyState >= 1
+      && player.start(current, audio.currentTime, volume * playbackGain, handleScheduledEnded)) {
+      scheduledPathRef.current = currentAudioPath;
+      player.scheduleNext(next, volume * nextPlaybackGain);
+      pauseHtmlAudio(audio);
+    }
+  }, [audioSourceKey, currentAudioPath, gaplessRevision, isPlaying, nextPlaybackGain, playbackGain, playbackOptions.preloadNext, scheduledNextPath]);
+
+  useEffect(() => {
+    const active = audioRef.current;
+    const standby = active === primaryAudioRef.current ? secondaryAudioRef.current : primaryAudioRef.current;
+    if (!standby || standby === active) return;
+    const path = nextPreloadTrack?.filePath;
+    if (!isTauriRuntime || !playbackOptions.preloadNext || !isPlaying || repeatMode === "one" || !path || path === currentTrack?.filePath) {
+      if (preparedAudioRef.current?.audio === standby) preparedAudioRef.current = null;
+      if (standby.getAttribute("src")) releaseTrackAudioSource(standby);
+      return;
+    }
+    if (preparedAudioRef.current?.sourceKey === path && preparedAudioRef.current.audio === standby) return;
+
+    let cancelled = false;
+    preparedAudioRef.current = null;
+    standby.preload = "auto";
+    void loadTrackAudioSource(standby, nextPreloadTrack, true, () => !cancelled && standby !== audioRef.current)
+      .then((sourceKey) => {
+        if (!cancelled && sourceKey && standby !== audioRef.current) preparedAudioRef.current = { audio: standby, sourceKey };
+      })
+      .catch(() => {
+        // Load errors are handled if the track is played.
+      });
+    return () => { cancelled = true; };
+  }, [currentTrack?.filePath, nextPreloadTrack?.filePath, isPlaying, repeatMode, playbackOptions.preloadNext]);
+
+  useEffect(() => {
+    if (!isTauriRuntime || !playbackOptions.normalizeVolume) return;
+    let cancelled = false;
+    const tracks = [currentTrack, nextPreloadTrack];
+    for (const track of tracks) {
+      const path = track?.filePath;
+      if (!track || !path || playbackGainsRef.current.has(path)) continue;
+      void loadPlaybackGain(track).then((gain) => {
+        if (cancelled) return;
+        const gains = playbackGainsRef.current;
+        if (gains.size >= 100) gains.delete(gains.keys().next().value!);
+        gains.set(path, gain);
+        updatePlaybackGains((revision) => revision + 1);
+      }).catch(() => {});
+    }
+    return () => { cancelled = true; };
+  }, [currentTrack?.filePath, nextPreloadTrack?.filePath, playbackOptions.normalizeVolume]);
+  const persistPlaybackSession = useEffectEvent(() => {
+    if (!playbackSessionReadyRef.current || isBrowserBackendRuntime) return;
+    const pendingPosition = pendingPlaybackPositionRef.current;
+    storePlaybackSession({
+      albumId: playbackAlbumId,
+      playlistId: playbackPlaylistId,
+      queueTrackIds,
+      currentTrackId: currentTrack?.id ?? null,
+      currentIndex: currentTrackIndex,
+      position: pendingPosition && pendingPosition.trackId === currentTrack?.id
+        ? pendingPosition.seconds
+        : playerBarRef.current?.getCurrentTime() ?? 0,
+      volume: playerBarRef.current?.getVolume() ?? 0.85,
+    });
+  });
+
+  useEffect(() => {
+    persistPlaybackSession();
+  }, [currentTrack?.id, currentTrackIndex, isPlaying, playbackAlbumId, playbackPlaylistId, queueTrackIds]);
+
+  useEffect(() => {
+    const save = () => persistPlaybackSession();
+    const timer = window.setInterval(save, 1000);
+    window.addEventListener("pagehide", save);
+    window.addEventListener("beforeunload", save);
+    document.addEventListener("visibilitychange", save);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("pagehide", save);
+      window.removeEventListener("beforeunload", save);
+      document.removeEventListener("visibilitychange", save);
+    };
+  }, []);
   const {
     audioAnalysisPacketRef,
     clearAudioAnalysisPacket,
@@ -731,25 +1063,41 @@ export function useAppController() {
   }
 
   function applyLibrarySnapshot(snapshot: LibrarySnapshot, options: { resetPlayback: boolean }) {
+    // Sidecar changes can leave both the track ID and the audio file unchanged.
+    lyricsGeneration.current++;
+    setTrackLyricsById({});
     setAlbums(snapshot.albums);
+    setAnalysisLibraryPath(snapshot.lastScanPath ?? "");
+    setLibraryRevision((revision) => revision + 1);
     applyPlaylistSnapshot(snapshot);
+    playbackSessionReadyRef.current = true;
     if (options.resetPlayback) {
       clearRemoteAudioAnalysisPacketCache();
-      setTrackLyricsById({});
       const restoredSelectedAlbumId = getInitialAlbumId(snapshot.albums, storedPlaybackPreferences.selectedAlbumId);
+      const restoredSession = restorePlaybackSession(savedPlaybackSession, snapshot.albums, snapshot.playlists);
+      setSelectedAlbumId(restoredSelectedAlbumId);
+      if (restoredSession) {
+        setPlaybackAlbumId(restoredSession.albumId);
+        setPlaybackPlaylistId(restoredSession.playlistId);
+        setEditedQueue(restoredSession.queueTrackIds, restoredSession.currentIndex);
+        pendingPlaybackPositionRef.current = restoredSession.track
+          ? { trackId: restoredSession.track.id, seconds: restoredSession.position }
+          : null;
+        setCurrentTrack(restoredSession.track);
+        setIsPlaying(false);
+        setLibraryLoadedInfo(snapshot);
+        return;
+      }
       const restoredPlaybackAlbumId =
         getInitialAlbumId(snapshot.albums, storedPlaybackPreferences.playbackAlbumId) ?? restoredSelectedAlbumId;
-      setSelectedAlbumId(restoredSelectedAlbumId);
       setPlaybackAlbumId(restoredPlaybackAlbumId);
       setPlaybackPlaylistId(null);
       const restoredTrack = getInitialTrack(snapshot.albums, restoredPlaybackAlbumId);
       const restoredAlbum = snapshot.albums.find((album) => album.id === restoredPlaybackAlbumId);
       setCurrentTrack(restoredTrack);
-      setPlaybackQueueTrackIds(
-        restoredAlbum
-          ? getAlbumQueueTracks(restoredAlbum, isShuffle, restoredTrack).map((track) => track.id)
-          : [],
-      );
+      if (restoredAlbum) {
+        setPlaybackQueueTrackIds(getAlbumQueueTracks(restoredAlbum, isShuffle, restoredTrack).map((track) => track.id));
+      }
     } else {
       setCurrentTrack((track) => {
         if (!track) return null;
@@ -865,7 +1213,11 @@ export function useAppController() {
       setCurrentTrack(syncedTrack);
     }
     if (!areEntityIdArraysEqual(playbackQueueTrackIds, state.queueTrackIds)) {
-      setPlaybackQueueTrackIds(state.queueTrackIds);
+      setPlaybackQueueTrackIds(state.queueTrackIds, state.queueIndex ?? null);
+    } else if (state.queueIndex != null && state.queueTrackIds[state.queueIndex] === state.currentTrackId
+      && queueIndexHintRef.current !== state.queueIndex) {
+      queueIndexHintRef.current = state.queueIndex;
+      setQueueIndexHint(state.queueIndex);
     }
 
     if (isPlaying !== state.isPlaying) {
@@ -1050,6 +1402,8 @@ export function useAppController() {
     setPlaybackPlaylistId(null);
     setPlaybackQueueTrackIds(queueTrackIds);
     setCurrentTrack(firstTrack);
+    if (currentTrack?.id === firstTrack?.id) seekTo(0);
+    setListeningEpisodeVersion((version) => version + 1);
     playerBarRef.current?.resetPosition();
     setIsPlaying(Boolean(firstTrack));
   }, [isShuffle]);
@@ -1064,25 +1418,31 @@ export function useAppController() {
     setPlaybackPlaylistId(null);
     setPlaybackQueueTrackIds(queueTrackIds);
     setCurrentTrack(track);
+    if (currentTrack?.id === track.id) seekTo(0);
+    setListeningEpisodeVersion((version) => version + 1);
     setIsPlaying(true);
   }, [albums, isShuffle, selectedAlbumId]);
 
-  const playPlaylistTrack = useCallback((track: Track, playlist: Playlist) => {
+  const playPlaylistTrack = useCallback((track: Track, playlist: Playlist, sourceIndex: number) => {
     const album = findAlbumByTrackId(track.id);
-    const nextQueue = getToggledQueueTracks(playlist.tracks, isShuffle, track);
+    const nextQueue = getToggledQueueTracks(playlist.tracks, isShuffle, track, sourceIndex);
     const queueTrackIds = nextQueue.map((queueTrack) => queueTrack.id);
+    const queueIndex = isShuffle ? 0 : sourceIndex;
     if (sendRemoteCommand("play-track", {
       albumId: album?.id ?? null,
       playlistId: playlist.id,
       trackId: track.id,
       isShuffle,
       queueTrackIds,
+      queueIndex,
     })) return;
 
     setPlaybackAlbumId(album?.id ?? null);
     setPlaybackPlaylistId(playlist.id);
-    setPlaybackQueueTrackIds(queueTrackIds);
+    setPlaybackQueueTrackIds(queueTrackIds, queueIndex);
     setCurrentTrack(track);
+    if (currentTrack?.id === track.id) seekTo(0);
+    setListeningEpisodeVersion((version) => version + 1);
     playerBarRef.current?.resetPosition();
     setIsPlaying(true);
   }, [albums, isShuffle]);
@@ -1099,12 +1459,15 @@ export function useAppController() {
       trackId: firstTrack.id,
       isShuffle,
       queueTrackIds,
+      queueIndex: 0,
     })) return;
 
     setPlaybackAlbumId(firstAlbum?.id ?? null);
     setPlaybackPlaylistId(playlist.id);
-    setPlaybackQueueTrackIds(queueTrackIds);
+    setPlaybackQueueTrackIds(queueTrackIds, 0);
     setCurrentTrack(firstTrack);
+    if (currentTrack?.id === firstTrack.id) seekTo(0);
+    setListeningEpisodeVersion((version) => version + 1);
     playerBarRef.current?.resetPosition();
     setIsPlaying(Boolean(firstTrack));
   }, [albums, isShuffle]);
@@ -1241,6 +1604,16 @@ export function useAppController() {
 
   async function deleteSelectedPlaylist(playlist: Playlist) {
     try {
+      const message = t("playlists.deleteConfirm", { playlist: playlist.name, count: playlist.trackCount });
+      const confirmed = isTauriRuntime && !isMockDataRuntime
+        ? await confirmDialog(message, {
+            title: t("playlists.deleteConfirmTitle"),
+            kind: "warning",
+            okLabel: t("playlists.deleteConfirmAction"),
+            cancelLabel: t("tags.cancel"),
+          })
+        : window.confirm(message);
+      if (!confirmed) return;
       if (!hasRealBackend) {
         setPlaylists((currentPlaylists) => currentPlaylists.filter((currentPlaylist) => currentPlaylist.id !== playlist.id));
         setSelectedPlaylistId(null);
@@ -1257,6 +1630,34 @@ export function useAppController() {
       setLibraryInfo({ key: "status.playlistDeleted" });
     } catch (error) {
       setLibraryInfo(toI18nError(error));
+    }
+  }
+
+  async function saveTrackIdsAsPlaylist(trackIds: EntityId[], name: string): Promise<boolean> {
+    const playlistName = name.trim();
+    if (!playlistName || trackIds.length === 0) return false;
+    try {
+      if (!hasRealBackend) {
+        const tracks = findTracksByIds(trackIds);
+        const playlist: Playlist = {
+          id: `saved-${Date.now()}`,
+          name: playlistName,
+          filePath: "",
+          trackCount: tracks.length,
+          missingTrackPaths: [],
+          tracks,
+        };
+        setPlaylists((current) => [...current, playlist]);
+      } else {
+        const snapshot = await createPlaylistWithTracks(playlistName, [...trackIds]);
+        applyPlaylistSnapshot(snapshot);
+        notifyLibraryChanged();
+      }
+      setLibraryInfo({ key: "status.playlistSaved" });
+      return true;
+    } catch (error) {
+      setLibraryInfo(toI18nError(error));
+      return false;
     }
   }
 
@@ -1335,20 +1736,101 @@ export function useAppController() {
     setSelectedPlaylistId(null);
   }
 
-  const playQueuedTrack = useCallback((track: Track) => {
-    const queueTrackIds = queue.map((track) => track.id);
-    const album = findAlbumByTrackId(track.id) ?? playbackAlbum;
-    const albumId = album?.id ?? selectedAlbumId;
+  const playQueuedTrack = useCallback((track: Track, index?: number) => {
+    const nextIndex = index ?? queueTrackIds.indexOf(track.id);
+    const albumId = findAlbumByTrackId(track.id)?.id ?? playbackAlbum?.id ?? selectedAlbumId;
     const playlistId = playbackPlaylist?.id ?? null;
-    if (sendRemoteCommand("play-track", { albumId, playlistId, trackId: track.id, isShuffle, queueTrackIds })) return;
+    if (sendRemoteCommand("play-track", { albumId, playlistId, trackId: track.id, isShuffle, queueTrackIds, queueIndex: nextIndex })) return;
 
-    setPlaybackAlbumId(albumId);
-    setPlaybackPlaylistId(playlistId);
-    setPlaybackQueueTrackIds(queueTrackIds);
+    startQueuedTrack(track, nextIndex);
+  }, [albums, currentTrack?.id, isShuffle, playbackAlbum, playbackPlaylist, queueTrackIds, selectedAlbumId]);
+
+  function startQueuedTrack(track: Track, index: number, autoplay = true, resetFailures = true) {
+    if (autoplay) setListeningEpisodeVersion((version) => version + 1);
+    if (resetFailures) failedPlaybackIndicesRef.current.clear();
+    pendingPlaybackPositionRef.current = null;
+    queueIndexHintRef.current = index;
+    setQueueIndexHint(index);
+    setPlaybackAlbumId(findAlbumByTrackId(track.id)?.id ?? playbackAlbumId);
+    const audio = audioRef.current;
+    if (currentTrack?.id === track.id) {
+      seekTo(0);
+      if (autoplay && isPlaying && audio?.getAttribute("src")) {
+        void playHtmlAudio(audio).catch((error: unknown) => setPlaybackError(String(error)));
+      }
+    }
     setCurrentTrack(track);
     playerBarRef.current?.resetPosition();
-    setIsPlaying(true);
-  }, [isShuffle, playbackAlbum, playbackPlaylist, queue, selectedAlbumId]);
+    setIsPlaying(autoplay);
+  }
+
+  function replacePlaybackQueue(trackIds: EntityId[], trackId?: EntityId | null, position: number | null = 0, autoplay = true, playlistId: EntityId | null = null, queueIndex: number | null = null) {
+    const tracks = findTracksByIds(trackIds);
+    const nextIds = tracks.map((track) => track.id);
+    const nextIndex = trackId != null
+      ? getActiveQueueIndex(nextIds, trackId, queueIndex)
+      : 0;
+    const first = tracks[nextIndex];
+    if (!first) return;
+    setPlaybackPlaylistId(playlistId);
+    setEditedQueue(nextIds, nextIndex);
+    if (position === null && first.id === currentTrack?.id) {
+      failedPlaybackIndicesRef.current.clear();
+      setIsPlaying(autoplay);
+      return;
+    }
+    startQueuedTrack(first, nextIndex, autoplay);
+    if (position !== null && position > 0) {
+      if (first.id === currentTrack?.id) playerBarRef.current?.seekTo(position, "handoff");
+      else pendingPlaybackPositionRef.current = { trackId: first.id, seconds: position };
+    }
+  }
+
+  function playTrackIds(trackIds: EntityId[]) {
+    const knownIds = findTracksByIds(trackIds).map((track) => track.id);
+    if (knownIds.length === 0 || sendRemoteCommand("set-queue", { queueTrackIds: knownIds, isPlaying: true, preservePosition: true })) return;
+    replacePlaybackQueue(knownIds, null, null);
+  }
+
+  function enqueueTrackIds(trackIds: EntityId[], placement: QueuePlacement = "end") {
+    const additions = findTracksByIds(trackIds).map((track) => track.id);
+    if (additions.length === 0 || sendRemoteCommand("append-queue", { queueTrackIds: additions, placement })) return;
+    const before = playbackQueueTrackIdsRef.current;
+    const activeIndex = getActiveQueueIndex(before, currentTrack?.id ?? null, queueIndexHintRef.current);
+    const nextQueue = insertQueueTracks(before, additions, activeIndex, placement);
+    failedPlaybackIndicesRef.current.clear();
+    setEditedQueue(nextQueue, activeIndex);
+    if (!currentTrack) {
+      const first = findTrackById(nextQueue[0]);
+      if (first) startQueuedTrack(first, 0, false);
+    }
+  }
+
+  function moveQueuedTrack(from: number, to: number) {
+    if (isBrowserBackendRuntime) return;
+    const change = moveQueueTrack(queueTrackIds, from, to, currentTrackIndex);
+    if (change.queue === queueTrackIds) return;
+    failedPlaybackIndicesRef.current.clear();
+    setEditedQueue([...change.queue], change.currentIndex);
+  }
+
+  function removeQueuedTrack(index: number) {
+    if (isBrowserBackendRuntime || !queue[index]) return;
+    const next = queue.filter((_, trackIndex) => trackIndex !== index);
+    const nextIndex = index === currentTrackIndex
+      ? Math.min(index, next.length - 1)
+      : currentTrackIndex - Number(index < currentTrackIndex);
+    failedPlaybackIndicesRef.current.clear();
+    setEditedQueue(next.map((track) => track.id), nextIndex);
+    if (index !== currentTrackIndex) return;
+    const replacement = next[nextIndex];
+    if (replacement) startQueuedTrack(replacement, nextIndex, isPlaying);
+    else {
+      setCurrentTrack(null);
+      setPlaybackPlaylistId(null);
+      setIsPlaying(false);
+    }
+  }
 
   function selectTrack(track: Track) {
     if (suppressedTrackClickRef.current?.trackId === track.id) {
@@ -1363,7 +1845,7 @@ export function useAppController() {
     setDetailTrackId(track.id);
     setTrackDetailTab(tab);
     if (tab === "lyrics") {
-      void loadTrackLyrics(track);
+      void loadTrackLyrics(track, true);
     }
   }, [trackLyricsById]);
 
@@ -1431,23 +1913,26 @@ export function useAppController() {
     if (event.pointerType === "touch") clearTrackLongPress();
   }
 
-  async function loadTrackLyrics(track: Track) {
+  async function loadTrackLyrics(track: Track, allowSidecar = false) {
+    const canLoadSidecar = allowSidecar && isTauriRuntime && hasRealBackend;
     if (!track.hasLyrics && !track.lyrics?.trim()) {
-      setTrackLyricsById((current) => ({ ...current, [String(track.id)]: null }));
-      return;
+      if (!canLoadSidecar) return;
     }
 
-    if (track.id in trackLyricsById) return;
+    if (track.id in trackLyricsById && (!canLoadSidecar || trackLyricsById[String(track.id)])) return;
 
     if (!hasRealBackend) {
       setTrackLyricsById((current) => ({ ...current, [String(track.id)]: track.lyrics ?? null }));
       return;
     }
 
+    const generation = lyricsGeneration.current;
     try {
       const lyrics = await loadTrackLyricsFromRepository(track.id);
+      if (generation !== lyricsGeneration.current) return;
       setTrackLyricsById((current) => ({ ...current, [String(track.id)]: lyrics }));
     } catch (error) {
+      if (generation !== lyricsGeneration.current) return;
       setTrackTagMessage(toI18nError(error));
       setTrackLyricsById((current) => ({ ...current, [String(track.id)]: null }));
     }
@@ -1456,7 +1941,7 @@ export function useAppController() {
   function changeTrackDetailTab(tab: "info" | "lyrics" | "artwork") {
     setTrackDetailTab(tab);
     if (tab === "lyrics" && detailTrack) {
-      void loadTrackLyrics(detailTrack);
+      void loadTrackLyrics(detailTrack, true);
     }
   }
 
@@ -1464,6 +1949,10 @@ export function useAppController() {
     if (!currentTrack) return;
     void loadTrackLyrics(currentTrack);
   }, [currentTrack]);
+
+  useEffect(() => {
+    if (trackDetailTab === "lyrics" && detailTrack) void loadTrackLyrics(detailTrack, true);
+  }, [albums]);
 
   function closeTrackDetail() {
     if (isSavingTrackTags || isSavingArtwork) return;
@@ -1482,7 +1971,8 @@ export function useAppController() {
       playAlbum(selectedAlbum);
       return;
     }
-    setIsPlaying((value) => !value);
+    if (isPlaying) setIsPlaying(false);
+    else resumeCurrentTrack();
   }
 
   function playPlayback() {
@@ -1491,6 +1981,14 @@ export function useAppController() {
     if (!currentTrack && selectedAlbum) {
       playAlbum(selectedAlbum);
       return;
+    }
+    resumeCurrentTrack();
+  }
+
+  function resumeCurrentTrack() {
+    failedPlaybackIndicesRef.current.clear();
+    if (isTauriRuntime && currentTrack?.filePath && (!audioSourceKey || audioRef.current?.error)) {
+      reloadAudioSource((request) => request + 1);
     }
     setIsPlaying(Boolean(currentTrack));
   }
@@ -1514,62 +2012,121 @@ export function useAppController() {
     const previousTrack = queue[previousIndex];
     if (!previousTrack) return;
 
-    setPlaybackAlbumId(playbackAlbum?.id ?? selectedAlbumId);
-    setCurrentTrack(previousTrack);
-    playerBarRef.current?.resetPosition();
-    setIsPlaying(true);
+    startQueuedTrack(previousTrack, previousIndex);
   }
 
   function playNextTrack(options: { autoplay?: boolean } = {}) {
     if (sendRemoteCommand("next")) return;
 
     if (queue.length === 0) return;
-    const nextTrack = getNextTrack({ currentTrackIndex, queue, repeatMode });
+    const nextIndex = getNextTrackIndex({ currentTrackIndex, queue, repeatMode });
+    const nextTrack = queue[nextIndex];
     if (!nextTrack) {
       setIsPlaying(false);
       seekTo(0);
       return;
     }
 
-    setCurrentTrack(nextTrack);
-    playerBarRef.current?.resetPosition();
-    setIsPlaying(options.autoplay ?? true);
+    startQueuedTrack(nextTrack, nextIndex, options.autoplay ?? true);
   }
 
-  function playResolvedTrackFromEnd(nextTrack: Track, state: PlaybackResolutionState, nextQueue: Track[] | null = null) {
-    if (nextQueue) {
-      setPlaybackQueueTrackIds(nextQueue.map((track) => track.id));
+  function handlePlaybackFailure(message: string) {
+    setPlaybackError(message);
+    if (!isPlaying || !playbackOptions.skipPlaybackErrors || isBrowserBackendRuntime || currentTrackIndex < 0) {
+      setIsPlaying(false);
+      return;
     }
-    setPlaybackAlbumId(state.playbackAlbumId ?? findAlbumByTrackId(nextTrack.id)?.id ?? state.selectedAlbumId);
-    setCurrentTrack(nextTrack);
-    playerBarRef.current?.resetPosition();
-    setIsPlaying(true);
+    const failed = failedPlaybackIndicesRef.current;
+    if (failed.has(currentTrackIndex)) return;
+    failed.add(currentTrackIndex);
+    const unavailableTracks = new Set([...failed].map((index) => queue[index]?.id));
+    const nextIndex = queue.findIndex((track, index) => index > currentTrackIndex && !unavailableTracks.has(track.id));
+    if (nextIndex < 0 || failed.size >= 5) {
+      setIsPlaying(false);
+      return;
+    }
+    const timer = sleepTimerRef.current;
+    if (timer?.type === "album" && findAlbumByTrackId(queue[nextIndex].id)?.id !== timer.albumId) {
+      setSleepTimer(null);
+      setIsPlaying(false);
+      return;
+    }
+    startQueuedTrack(queue[nextIndex], nextIndex, true, false);
   }
 
   function resolveEndedPlayback() {
     const state = playbackResolutionRef.current;
-    const resolution = resolveEndedTrack(state, shuffleTracks);
+    const timer = sleepTimerRef.current;
+    const albumTimerActive = timer?.type === "album";
+    if (albumTimerActive && state) {
+      const nextTrack = state.queue[state.currentTrackIndex + 1];
+      const nextAlbum = nextTrack ? findAlbumByTrackId(nextTrack.id) : null;
+      if (nextAlbum?.id !== timer.albumId) {
+        setSleepTimer(null);
+        setIsPlaying(false);
+        seekTo(0);
+        return;
+      }
+    }
+    const resolution = resolveEndedTrack(
+      albumTimerActive && state ? { ...state, repeatMode: "off" } : state,
+      shuffleTracks,
+    );
 
     if (resolution.type === "restart-track") {
-      seekTo(0);
-      setIsPlaying(true);
+      if (currentTrack) startQueuedTrack(currentTrack, currentTrackIndex);
       return;
     }
 
     if (resolution.type === "stop-at-start") {
+      setIsPlaying(false);
       seekTo(0);
       return;
     }
 
     if (resolution.type === "play-track" && state) {
-      playResolvedTrackFromEnd(resolution.track, state, resolution.nextQueue);
+      const prepared = preparedAudioRef.current;
+      if (prepared && prepared.sourceKey === resolution.track.filePath && !prepared.audio.error && prepared.audio.readyState >= 2
+        && gaplessPlayerRef.current?.position(resolution.track.filePath) == null) {
+        const userVolume = playerBarRef.current?.getVolume() ?? 0.85;
+        const gain = playbackOptions.normalizeVolume ? playbackGainsRef.current.get(prepared.sourceKey) ?? 1 : 1;
+        prepared.audio.volume = userVolume * gain;
+        promotedAudioRef.current = prepared;
+        void playHtmlAudio(prepared.audio).catch(() => {});
+      }
+      if (resolution.nextQueue) setPlaybackQueueTrackIds(resolution.nextQueue.map((track) => track.id), resolution.index, true);
+      startQueuedTrack(resolution.track, resolution.index);
     }
   }
 
   function handleTrackEnded() {
-    setIsPlaying(false);
-    window.setTimeout(resolveEndedPlayback, 0);
+    if (isPlaying) resolveEndedPlayback();
   }
+
+  function changeSleepTimer(minutes: number | "album" | null) {
+    if (minutes === "album") {
+      const album = findAlbumByTrackId(currentTrack?.id ?? null);
+      if (album) setSleepTimer({ type: "album", albumId: album.id });
+    } else {
+      setSleepTimer(minutes === null ? null : { type: "time", deadline: Date.now() + minutes * 60000, minutes });
+    }
+  }
+
+  useEffect(() => {
+    if (sleepTimer?.type !== "time") return;
+    const expire = () => {
+      if (sleepTimerRef.current !== sleepTimer) return;
+      setIsPlaying(false);
+      setSleepTimer(null);
+    };
+    const check = () => { if (Date.now() >= sleepTimer.deadline) expire(); };
+    const timeout = window.setTimeout(expire, Math.max(0, sleepTimer.deadline - Date.now()));
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.clearTimeout(timeout);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [sleepTimer]);
 
   function cycleRepeatMode() {
     const nextRepeatMode = getNextRepeatMode(repeatMode);
@@ -1580,7 +2137,9 @@ export function useAppController() {
 
   function changeShuffle(nextShuffle: boolean, source = "programmatic") {
     const albumForQueue = playbackAlbum ?? findAlbumByTrackId(currentTrack?.id ?? null);
-    const sourceTracks = playbackPlaylist?.tracks ?? albumForQueue?.tracks ?? queue;
+    const sourceTracks = customQueueOrderRef.current
+      ? findTracksByIds(customQueueOrderRef.current)
+      : playbackPlaylist?.tracks ?? albumForQueue?.tracks ?? queue;
     const nextQueueTrackIds = getToggledQueueTracks(sourceTracks, nextShuffle, currentTrack).map((track) => track.id);
 
     if (source !== "remote-sync") {
@@ -1588,7 +2147,7 @@ export function useAppController() {
     }
 
     setIsShuffle(nextShuffle);
-    setPlaybackQueueTrackIds(nextQueueTrackIds);
+    setPlaybackQueueTrackIds(nextQueueTrackIds, null, true);
   }
 
   function toggleShuffle() {
@@ -2298,6 +2857,8 @@ export function useAppController() {
     dispatchRemotePlayerCommand(command, {
       albums,
       changeShuffle,
+      currentTrackId: currentTrack?.id ?? null,
+      enqueueTrackIds,
       findAlbumByTrackId,
       findTrackById,
       findTracksByIds,
@@ -2309,11 +2870,13 @@ export function useAppController() {
       refreshLibrary,
       refreshPlaylist,
       repeatMode,
+      replacePlaybackQueue,
       resetPlayerPosition: () => playerBarRef.current?.resetPosition(),
       seekTo,
       selectAlbum,
       selectTrack,
       setCurrentTrack,
+      restartListeningEpisode: () => setListeningEpisodeVersion((version) => version + 1),
       setIsPlaying,
       setPlaybackAlbumId,
       setPlaybackPlaylistId,
@@ -2337,6 +2900,7 @@ export function useAppController() {
       playbackAlbumId,
       playbackPlaylistId,
       queueTrackIds: queue.map((track) => track.id),
+      queueIndex: currentTrackIndex,
       repeatMode,
       selectedAlbumId,
       volume: playerBarRef.current?.getVolume() ?? 0.85,
@@ -2505,6 +3069,10 @@ export function useAppController() {
     (libraryInfo.key !== "status.loadedAlbums" || libraryWorkerInfo.key !== "status.workerIdle");
 
   return {
+    albums,
+    analysisLibraryPath,
+    libraryRevision,
+    refreshLibrary,
     albumListMode,
     albumPanelDragStartRef,
     albumPanelRef,
@@ -2526,6 +3094,8 @@ export function useAppController() {
     artworkSearchQuery,
     audioAnalysisPacketRef,
     audioRef,
+    primaryAudioRef,
+    secondaryAudioRef,
     availableAppUpdate,
     cancelAlbumTagEditing,
     changeLibrarySidebarSectionOpen,
@@ -2542,6 +3112,7 @@ export function useAppController() {
     currentTrack,
     cycleRepeatMode,
     deleteSelectedPlaylist,
+    saveTrackIdsAsPlaylist,
     detailAlbum,
     detailArtworkSrc,
     detailLyrics,
@@ -2602,6 +3173,7 @@ export function useAppController() {
     overscrollAlbumPanelPointer,
     overscrollAlbumPanelTouch,
     pausePlayback,
+    enqueueTrackIds,
     playAlbum,
     playNextTrack,
     playPlayback,
@@ -2610,9 +3182,17 @@ export function useAppController() {
     playPreviousTrack,
     playQueuedTrack,
     playTrack,
+    playTrackIds,
     previewSelectedArtworkCandidate,
     playbackAlbum,
     playbackError,
+    playbackGain,
+    getScheduledPosition,
+    getScheduledDuration,
+    isScheduledPlayback,
+    seekScheduledPlayback,
+    changeScheduledVolume,
+    playbackOptions,
     playbackSource,
     playerBarRef,
     playlistSortDirection,
@@ -2620,6 +3200,12 @@ export function useAppController() {
     playlists,
     query,
     queue,
+    currentTrackIndex,
+    moveQueuedTrack,
+    removeQueuedTrack,
+    changeSleepTimer,
+    sleepTimer,
+    initialPlaybackVolume: savedPlaybackSession?.volume,
     remoteAccess,
     remotePlaybackClockRef,
     reloadSelectedPlaylist,
@@ -2656,6 +3242,8 @@ export function useAppController() {
     setIsSidebarCollapsed,
     setLocale,
     setLyricsOnly,
+    handlePlaybackFailure,
+    setPlaybackOptions,
     setPlaybackError,
     setPlaylistSortDirection,
     setPlaylistSortMode,

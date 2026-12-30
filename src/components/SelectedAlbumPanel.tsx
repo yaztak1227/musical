@@ -1,5 +1,5 @@
 import { useState, type CSSProperties, type PointerEvent, type RefObject, type TouchEvent } from "react";
-import { Check, Heart, Pencil, Play, Plus, Save, ScrollText, Star, X } from "lucide-react";
+import { Check, Heart, ListPlus, Pencil, Play, Plus, Save, ScrollText, Star, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
@@ -9,6 +9,7 @@ import { prepareMarquee } from "@/lib/marqueeUtils";
 import type { AlbumTagDraft } from "@/lib/tagEditing";
 import type { I18nMessage, TFunction } from "@/types/app";
 import type { Album, EntityId, Playlist, Track } from "@/types/audio";
+import type { QueuePlacement } from "@/features/playback/domain/playbackQueue";
 
 type TrackDetailTab = "info" | "lyrics" | "artwork";
 
@@ -45,6 +46,7 @@ type SelectedAlbumPanelProps = {
   onAddTrackToPlaylist: (track: Track, playlist: Playlist) => void;
   onAddTracksToPlaylist: (tracks: Track[], playlist: Playlist) => void;
   onPlayTrack: (track: Track, albumId: EntityId) => void;
+  onEnqueueTrack: (track: Track, placement: QueuePlacement) => void;
   onSaveAlbumTags: () => void;
   onSelectTrack: (track: Track) => void;
   onStartAlbumTagEditing: () => void;
@@ -83,6 +85,7 @@ export function SelectedAlbumPanel({
   onAddTrackToPlaylist,
   onAddTracksToPlaylist,
   onPlayTrack,
+  onEnqueueTrack,
   onSaveAlbumTags,
   onSelectTrack,
   onStartAlbumTagEditing,
@@ -95,6 +98,7 @@ export function SelectedAlbumPanel({
 }: SelectedAlbumPanelProps) {
   const [isAlbumPlaylistMenuOpen, setIsAlbumPlaylistMenuOpen] = useState(false);
   const [playlistMenuTrackId, setPlaylistMenuTrackId] = useState<EntityId | null>(null);
+  const [queueMenuTrackId, setQueueMenuTrackId] = useState<EntityId | null>(null);
   const selectedAlbumArtworkSrc = selectedAlbum ? getArtworkSrc(selectedAlbum) : "";
   const hasAlbumSaveSuccess =
     albumTagMessage?.key === "tags.saved" || albumTagMessage?.key === "tags.partialSaved" || albumTagMessage?.key === "tags.mockSaved";
@@ -385,11 +389,39 @@ export function SelectedAlbumPanel({
                     <small>{formatTrackDuration(track)}</small>
                     <span className="track-playlist-add-wrap">
                       <button
+                        aria-expanded={queueMenuTrackId === track.id}
+                        aria-label={t("playlists.trackActions", { track: localizeLibraryText(track.title, t) })}
+                        className="track-playlist-add-button"
+                        onClick={() => {
+                          setPlaylistMenuTrackId(null);
+                          setQueueMenuTrackId((id) => id === track.id ? null : track.id);
+                        }}
+                        title={t("playbackExtra.addToQueue")}
+                        type="button"
+                      >
+                        <ListPlus aria-hidden="true" />
+                      </button>
+                      {queueMenuTrackId === track.id ? (
+                        <div className="track-playlist-menu" role="menu" aria-label={t("player.queue")}>
+                          <button onClick={() => { onEnqueueTrack(track, "next"); setQueueMenuTrackId(null); }} role="menuitem" type="button">
+                            {t("playbackExtra.playNext")}
+                          </button>
+                          <button onClick={() => { onEnqueueTrack(track, "end"); setQueueMenuTrackId(null); }} role="menuitem" type="button">
+                            {t("playbackExtra.addToQueue")}
+                          </button>
+                        </div>
+                      ) : null}
+                    </span>
+                    <span className="track-playlist-add-wrap">
+                      <button
                         aria-expanded={playlistMenuTrackId === track.id}
                         aria-label={t("playlists.addTrack", { track: localizeLibraryText(track.title, t) })}
                         className="track-playlist-add-button"
                         disabled={playlists.length === 0}
-                        onClick={() => setPlaylistMenuTrackId((currentTrackId) => (currentTrackId === track.id ? null : track.id))}
+                        onClick={() => {
+                          setQueueMenuTrackId(null);
+                          setPlaylistMenuTrackId((currentTrackId) => (currentTrackId === track.id ? null : track.id));
+                        }}
                         title={playlists.length === 0 ? t("playlists.noPlaylists") : t("playlists.addTrack", { track: localizeLibraryText(track.title, t) })}
                         type="button"
                       >

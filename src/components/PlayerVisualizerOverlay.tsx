@@ -1,3 +1,5 @@
+import { useLyricScene, tintPalette } from "@/features/discovery/useLyricScene";
+import type { PlayerBarHandle } from "./PlayerBar";
 import { type MouseEvent, type PointerEvent, type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Pause, Play, Sparkles, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -36,6 +38,7 @@ type RemotePlaybackClock = {
 };
 
 type PlayerVisualizerOverlayProps = {
+  playerClock?: RefObject<PlayerBarHandle | null>;
   audioAnalysisPacketRef: RefObject<RemoteAudioAnalysisPacket | null>;
   audioRef: RefObject<HTMLAudioElement | null>;
   currentAlbum: Album | null;
@@ -174,6 +177,7 @@ function expandFrequencyDynamics(source: Uint8Array, target: Uint8Array) {
 }
 
 export function PlayerVisualizerOverlay({
+  playerClock,
   audioAnalysisPacketRef,
   audioRef,
   currentAlbum,
@@ -238,17 +242,20 @@ export function PlayerVisualizerOverlay({
   const trackTitle = currentTrack ? localizeLibraryText(currentTrack.title, t) : t("player.nothingSelected");
   const artist = currentTrack ? localizeLibraryText(currentTrack.artist, t) : t("player.pickPrompt");
   const artworkSrc = currentAlbum ? getArtworkSrc(currentAlbum) : "";
-  const lyricLines = currentLyrics ? currentLyrics.replace(/\r\n/g, "\n").split("\n") : [];
+  const scene = useLyricScene(currentTrack?.id, currentLyrics, playerClock, reducedMotion);
   const isVisualizerLive = isPlaying && (hasAudioAnalysis || preferRemoteAudioAnalysis || Boolean(audioAnalysisPacketRef.current?.frames.length));
   // The live loop reads image refs directly; only an idle one-shot needs an image-load refresh.
   const idleCharacterImageVersion = isVisualizerLive ? 0 : characterImageVersion;
   const resolvedPalette = useMemo(
-    () => resolveVisualizerPalette(paletteMode, visualizerPalette, artworkSrc),
-    [artworkSrc, paletteMode, visualizerPalette],
+    () => {
+      const base = resolveVisualizerPalette(paletteMode, visualizerPalette, artworkSrc);
+      return scene.mood ? resolveVisualizerPalette("theme", tintPalette(base.colors, scene.mood), artworkSrc) : base;
+    },
+    [artworkSrc, paletteMode, visualizerPalette, scene.mood],
   );
   const auroraVisualizerPalette = useMemo(
-    () => getAuroraVisualizerPalette(resolvedPalette.colors, paletteMode),
-    [paletteMode, resolvedPalette.colors],
+    () => getAuroraVisualizerPalette(resolvedPalette.colors, scene.mood ? "theme" : paletteMode),
+    [paletteMode, resolvedPalette.colors, scene.mood],
   );
   const auroraVisualProfile = resolvedPalette.profile;
   const overlayStyle: VisualizerCssSettings = resolvedPalette.css;
@@ -456,6 +463,7 @@ export function PlayerVisualizerOverlay({
     const visualFrequencyValues = new Uint8Array(256);
     const visualizerRenderer = createVisualizerRenderer({
       mode,
+      lyricMood: scene.mood,
       palette: resolvedPalette.colors,
       auroraPalette: auroraVisualizerPalette,
       paletteMode,
@@ -556,7 +564,7 @@ export function PlayerVisualizerOverlay({
       window.cancelAnimationFrame(animationFrame);
       resizeObserver.disconnect();
     };
-  }, [audioAnalysisPacketRef, auroraVisualProfile, auroraVisualizerPalette, idleCharacterImageVersion, isChibiModeEnabled, isOrchestraModeEnabled, isVisualizerLive, mode, modeRuntimeVersion, paletteMode, preferRemoteAudioAnalysis, reducedMotion, remotePlaybackClockRef, resolvedPalette.colors, resolvedPalette.legacyOriginalHueCycle, webglVisualizerVersion]);
+  }, [scene.mood, audioAnalysisPacketRef, auroraVisualProfile, auroraVisualizerPalette, idleCharacterImageVersion, isChibiModeEnabled, isOrchestraModeEnabled, isVisualizerLive, mode, modeRuntimeVersion, paletteMode, preferRemoteAudioAnalysis, reducedMotion, remotePlaybackClockRef, resolvedPalette.colors, resolvedPalette.legacyOriginalHueCycle, webglVisualizerVersion]);
 
   return (
     <section aria-label={t("player.visualizerLabel")} aria-modal="true" className="player-visualizer-overlay" role="dialog" style={overlayStyle}>
@@ -585,14 +593,16 @@ export function PlayerVisualizerOverlay({
               </div>
             </header>
 
-            {lyricLines.length > 0 ? (
+            {scene.lines.length > 0 ? (
               <section className="visualizer-lyrics-panel" aria-label={t("player.lyrics")}>
                 <div className="visualizer-lyrics-header">
                   <span>{t("player.lyrics")}</span>
+                  {scene.available && <button type="button" aria-pressed={scene.enabled} onClick={scene.toggle}
+                    title={scene.unavailable ? t("mix.unavailable") : undefined}>{t("mix.lyricColor")}</button>}
                 </div>
-                <div className="visualizer-lyrics-textbox">
-                  {lyricLines.map((line, index) => (
-                    <p key={`${line}-${index}`}>{line}</p>
+                <div className="visualizer-lyrics-textbox" ref={scene.boxRef}>
+                  {scene.lines.map((line, index) => (
+                    <p key={index} aria-current={scene.active === index ? "true" : undefined}>{line.text}</p>
                   ))}
                 </div>
               </section>

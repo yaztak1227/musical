@@ -13,9 +13,18 @@ export function areEntityIdArraysEqual(first: EntityId[] | null, second: EntityI
 
 export function waitForNextPaint() {
   return new Promise<void>((resolve) => {
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => resolve());
+    // Occluded WebViews may stop drawing. The playback queue and analysis
+    // priorities must still be restored when the desktop starts in the background.
+    if (document.hidden) return resolve();
+    let frame = window.requestAnimationFrame(() => {
+      frame = window.requestAnimationFrame(finish);
     });
+    const fallback = window.setTimeout(finish, 250);
+    function finish() {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(fallback);
+      resolve();
+    }
   });
 }
 

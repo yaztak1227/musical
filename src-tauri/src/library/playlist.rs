@@ -13,9 +13,11 @@ use super::{
     playlist_dir_for_root, playlist_track_path, repair_mojibake, required_app_database_path,
     sniff_picture_extension, to_error_string, unique_playlist_id, unix_timestamp_millis,
     AddTrackToPlaylistRequest, AddTracksToPlaylistRequest, CreatePlaylistFromAlbumRequest,
-    CreatePlaylistRequest, DeletePlaylistRequest, LibrarySnapshot, PlaylistArtworkUpdateRequest,
+    CreatePlaylistRequest, CreatePlaylistWithTracksRequest, DeletedPlaylistRecord,
+    DeletePlaylistRequest, LibrarySnapshot, PlaylistArtworkUpdateRequest,
     PlaylistArtworkUpdateResult, PlaylistFile, PlaylistRecord, RemovePlaylistTrackRequest,
-    RenamePlaylistRequest, ReorderPlaylistTrackRequest, TrackRecord, M3U_EXTENSIONS,
+    RenamePlaylistRequest, ReorderPlaylistTrackRequest, RestoreDeletedPlaylistRequest,
+    TrackRecord, M3U_EXTENSIONS,
     PLAYLIST_EXTENSION, PLS_EXTENSION,
 };
 use crate::atomic_file;
@@ -43,7 +45,7 @@ pub struct PlaylistTrackAddMutationResult {
     pub track_count: usize,
 }
 
-fn lock_playlist_mutations() -> Result<MutexGuard<'static, ()>, String> {
+pub(super) fn lock_playlist_mutations() -> Result<MutexGuard<'static, ()>, String> {
     PLAYLIST_MUTATION_LOCK
         .lock()
         .map_err(|error| error.to_string())
@@ -162,6 +164,38 @@ fn create_playlist_unlocked(
         name: playlist_name.to_owned(),
         track_count: 0,
     })
+}
+
+/// Save a queue or a discovery preview in one write. These sources are ordered
+/// sequences, so duplicate track IDs must remain duplicate playlist entries.
+pub fn create_playlist_with_tracks(
+    app: &AppHandle,
+    request: CreatePlaylistWithTracksRequest,
+) -> Result<LibrarySnapshot, String> {
+    let _mutation_guard = lock_playlist_mutations()?;
+    let name = request.name.trim();
+    if name.is_empty() {
+        return Err("library.error.emptyPlaylistName".to_owned());
+    }
+    let library_root = current_library_root(app)?;
+    let database_path = required_app_database_path(app)?;
+    let connection = open_database_for_read(&database_path)?;
+    let track_paths = request.track_ids.iter()
+        .map(|id| load_track_file_path_from_connection(&connection, id)
+            .map(|path| playlist_track_path(&library_root, &path)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let playlist_dir = playlist_dir_for_root(&library_root);
+    fs::create_dir_all(&playlist_dir).map_err(to_error_string)?;
+    let playlist_id = unique_generated_playlist_id(&playlist_dir)?;
+    let file_path = playlist_dir.join(format!("{playlist_id}.{PLAYLIST_EXTENSION}"));
+    write_playlist_file(&file_path, &PlaylistFile {
+        version: 1,
+        id: playlist_id,
+        name: name.to_owned(),
+        artwork_path: None,
+        track_paths,
+    })?;
+    load_snapshot(app)
 }
 
 pub fn add_track_to_playlist(
@@ -295,23 +329,130 @@ fn delete_playlist_unlocked(
 ) -> Result<String, String> {
     let library_root = current_library_root(app)?;
     let playlist_path = playlist_file_path_for_id(&library_root, &request.playlist_id)?;
+    archive_playlist_file(&playlist_path)?;
+    Ok(request.playlist_id)
+}
+
+const PLAYLIST_ARTWORK_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff"];
+const DELETED_PLAYLISTS_DIR: &str = ".deleted-playlists";
+
+fn playlist_files_with_artwork(playlist_path: &Path) -> Vec<PathBuf> {
     let playlist_stem = playlist_path
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .unwrap_or_default()
-        .to_owned();
-
-    fs::remove_file(&playlist_path).map_err(to_error_string)?;
+        .unwrap_or_default();
+    let mut paths = vec![playlist_path.to_path_buf()];
     if let Some(parent) = playlist_path.parent() {
-        for extension in ["jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff"] {
+        for extension in PLAYLIST_ARTWORK_EXTENSIONS {
             let artwork_path = parent.join(format!("{playlist_stem}.{extension}"));
             if artwork_path.is_file() {
-                let _ = fs::remove_file(artwork_path);
+                paths.push(artwork_path);
             }
         }
     }
+    paths
+}
 
-    Ok(request.playlist_id)
+fn move_playlist_files(paths: &[PathBuf], destination: &Path) -> Result<(), String> {
+    if paths.iter().any(|path| destination.join(path.file_name().unwrap_or_default()).exists()) {
+        return Err("library.error.playlistRestoreConflict".to_owned());
+    }
+    let mut moved = Vec::new();
+    for path in paths {
+        let target = destination.join(path.file_name().unwrap_or_default());
+        if let Err(error) = fs::rename(path, &target) {
+            for (original, archived) in moved.into_iter().rev() {
+                let _ = fs::rename(archived, original);
+            }
+            return Err(to_error_string(error));
+        }
+        moved.push((path.clone(), target));
+    }
+    Ok(())
+}
+
+fn archive_playlist_file(playlist_path: &Path) -> Result<(), String> {
+    let playlist_dir = playlist_path.parent().ok_or("invalid playlist path")?;
+    let archive_root = playlist_dir.join(DELETED_PLAYLISTS_DIR);
+    fs::create_dir_all(&archive_root).map_err(to_error_string)?;
+    let base = format!("deleted-{}", unix_timestamp_millis()?);
+    let mut archive_dir = archive_root.join(&base);
+    let mut suffix = 2;
+    while archive_dir.exists() {
+        archive_dir = archive_root.join(format!("{base}-{suffix}"));
+        suffix += 1;
+    }
+    fs::create_dir(&archive_dir).map_err(to_error_string)?;
+    let paths = playlist_files_with_artwork(playlist_path);
+    if let Err(error) = move_playlist_files(&paths, &archive_dir) {
+        let _ = fs::remove_dir(&archive_dir);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn archive_playlist_path(archive_dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(archive_dir).ok()?.filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.is_file() && path.extension().and_then(|ext| ext.to_str())
+            .is_some_and(|ext| [PLAYLIST_EXTENSION, "m3u", "m3u8", PLS_EXTENSION]
+                .iter().any(|known| ext.eq_ignore_ascii_case(known))))
+}
+
+pub fn list_deleted_playlists(app: &AppHandle) -> Result<Vec<DeletedPlaylistRecord>, String> {
+    let library_root = current_library_root(app)?;
+    list_deleted_playlists_for_root(&library_root)
+}
+
+fn list_deleted_playlists_for_root(library_root: &Path) -> Result<Vec<DeletedPlaylistRecord>, String> {
+    let root = playlist_dir_for_root(library_root).join(DELETED_PLAYLISTS_DIR);
+    if !root.is_dir() { return Ok(Vec::new()); }
+    let mut deleted = Vec::new();
+    for entry in fs::read_dir(&root).map_err(to_error_string)? {
+        let entry = entry.map_err(to_error_string)?;
+        if !entry.file_type().map_err(to_error_string)?.is_dir() { continue; }
+        let Some(archive_id) = entry.file_name().to_str().map(str::to_owned) else { continue; };
+        let Some(path) = archive_playlist_path(&entry.path()) else { continue; };
+        let playlist = read_mplaylist_file(&path).ok();
+        deleted.push(DeletedPlaylistRecord {
+            archive_id,
+            name: playlist.as_ref().map(|file| file.name.clone()).unwrap_or_else(||
+                path.file_stem().unwrap_or_default().to_string_lossy().into_owned()),
+            track_count: playlist.map(|file| file.track_paths.len()).unwrap_or(0),
+        });
+    }
+    deleted.sort_by(|left, right| right.archive_id.cmp(&left.archive_id));
+    Ok(deleted)
+}
+
+pub fn restore_deleted_playlist(
+    app: &AppHandle,
+    request: RestoreDeletedPlaylistRequest,
+) -> Result<LibrarySnapshot, String> {
+    let _mutation_guard = lock_playlist_mutations()?;
+    let library_root = current_library_root(app)?;
+    restore_deleted_playlist_for_root(&library_root, &request.archive_id)?;
+    load_snapshot(app)
+}
+
+fn restore_deleted_playlist_for_root(library_root: &Path, archive_id: &str) -> Result<(), String> {
+    if Path::new(archive_id).file_name().and_then(|name| name.to_str()) != Some(archive_id)
+        || archive_id == "." || archive_id == ".." {
+        return Err("library.error.playlistNotFound".to_owned());
+    }
+    let playlist_dir = playlist_dir_for_root(library_root);
+    let archive_dir = playlist_dir.join(DELETED_PLAYLISTS_DIR).join(archive_id);
+    let playlist_path = archive_playlist_path(&archive_dir)
+        .ok_or("library.error.playlistNotFound")?;
+    let stem = playlist_path.file_stem().and_then(|name| name.to_str())
+        .ok_or("library.error.playlistNotFound")?;
+    if playlist_file_path_for_id(library_root, stem).is_ok() {
+        return Err("library.error.playlistRestoreConflict".to_owned());
+    }
+    let paths = playlist_files_with_artwork(&playlist_path);
+    move_playlist_files(&paths, &playlist_dir)?;
+    fs::remove_dir(&archive_dir).map_err(to_error_string)?;
+    Ok(())
 }
 
 pub fn remove_playlist_track(
@@ -467,6 +608,62 @@ pub(super) fn unique_generated_playlist_id(playlist_dir: &Path) -> Result<String
         suffix += 1;
     }
     Ok(candidate)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn fixture() -> PathBuf {
+        let root = super::super::tests::unique_temp_dir();
+        fs::create_dir_all(playlist_dir_for_root(&root)).unwrap();
+        root
+    }
+
+    #[test]
+    fn archive_and_restore_preserve_artwork_order_and_duplicates() {
+        let root = fixture();
+        let dir = playlist_dir_for_root(&root);
+        let playlist_path = dir.join("repeat.mplaylist");
+        let original = PlaylistFile {
+            version: 1,
+            id: "repeat".to_owned(),
+            name: "A → B → A".to_owned(),
+            artwork_path: Some(dir.join("repeat.png").to_string_lossy().into_owned()),
+            track_paths: vec!["a.mp3".to_owned(), "b.mp3".to_owned(), "a.mp3".to_owned()],
+        };
+        write_playlist_file(&playlist_path, &original).unwrap();
+        fs::write(dir.join("repeat.png"), b"artwork").unwrap();
+
+        archive_playlist_file(&playlist_path).unwrap();
+        assert!(!playlist_path.exists());
+        assert!(!dir.join("repeat.png").exists());
+        let deleted = list_deleted_playlists_for_root(&root).unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].name, original.name);
+        assert_eq!(deleted[0].track_count, 3);
+
+        restore_deleted_playlist_for_root(&root, &deleted[0].archive_id).unwrap();
+        assert_eq!(read_mplaylist_file(&playlist_path).unwrap(), original);
+        assert_eq!(fs::read(dir.join("repeat.png")).unwrap(), b"artwork");
+        assert!(list_deleted_playlists_for_root(&root).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_never_overwrites_a_new_playlist_or_artwork() {
+        let root = fixture();
+        let dir = playlist_dir_for_root(&root);
+        let path = dir.join("repeat.mplaylist");
+        fs::write(&path, b"old").unwrap();
+        archive_playlist_file(&path).unwrap();
+        let archive_id = list_deleted_playlists_for_root(&root).unwrap()[0].archive_id.clone();
+        fs::write(&path, b"new").unwrap();
+        assert!(restore_deleted_playlist_for_root(&root, &archive_id).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert!(restore_deleted_playlist_for_root(&root, "../repeat").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 pub(super) fn load_all_tracks_by_playlist_path(
@@ -652,6 +849,7 @@ pub(super) fn load_playlist_file_best_effort(
 
 pub(super) fn parse_m3u_playlist(library_root: &Path, path: &Path, text: &str) -> PlaylistFile {
     let track_paths = text
+        .trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))

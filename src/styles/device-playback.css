@@ -1,0 +1,333 @@
+.device-playback-controls,
+.device-handoff-controls,
+.device-party-invite {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.device-playback-controls button,
+.device-playback-controls select {
+  min-height: 32px;
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--foreground);
+  background: var(--background);
+}
+
+.device-playback-controls p {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: 0.82em;
+}
+
+.device-phone-invite summary {
+  color: var(--primary);
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 760;
+}
+
+.device-phone-invite img {
+  margin-block: 6px;
+}
+
+.tv-device-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.tv-device-actions button {
+  display: inline-flex;
+  min-height: 38px;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid color-mix(in oklch, var(--app-on-player), transparent 58%);
+  border-radius: 9px;
+  color: var(--app-on-player);
+  background: transparent;
+  font-size: clamp(12px, 1.15vw, 17px);
+  font-weight: 700;
+}
+
+.tv-device-actions button.is-focused {
+  border-color: var(--app-on-player);
+  background: color-mix(in oklch, var(--app-on-player), transparent 78%);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--app-on-player), transparent 84%);
+}
+
+.tv-device-actions button:disabled {
+  opacity: 0.48;
+}
+
+.tv-display-albums .tv-device-actions,
+.tv-display-tracks .tv-device-actions {
+  display: none;
+}
+
+.tv-mood-presets button {
+  display: flex;
+  min-height: 54px;
+}
+
+body:has(.phone-remote) {
+  overflow: auto;
+}
+
+.phone-remote {
+  width: min(100%, 540px);
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-inline: auto;
+  padding: 20px 16px 0;
+  color: var(--foreground);
+}
+
+.phone-remote-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.phone-remote-header h1,
+.phone-remote-current h2,
+.phone-remote-current p,
+.phone-remote-status {
+  margin: 0;
+}
+
+.phone-remote-header h1 {
+  font-size: 1.2rem;
+  font-weight: 760;
+}
+
+.phone-remote-header svg {
+  color: var(--primary);
+}
+
+.phone-remote-current {
+  display: grid;
+  justify-items: center;
+  gap: 7px;
+  padding-block: clamp(8px, 4dvh, 34px) 3px;
+  text-align: center;
+}
+
+.phone-remote-current h2 {
+  margin-top: 6px;
+  max-width: 100%;
+  font-size: clamp(1.35rem, 6vw, 2rem);
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+
+.phone-remote-current p,
+.phone-remote-status,
+.phone-remote-queue ol,
+.party-remote-tracks small {
+  color: var(--muted-foreground);
+}
+
+.phone-remote-cover {
+  width: clamp(100px, 30dvh, 232px);
+  max-width: 80%;
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--muted);
+  color: var(--primary);
+  overflow: hidden;
+}
+
+.phone-remote-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.phone-remote-queue {
+  padding-inline: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.phone-remote-queue summary {
+  min-height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.phone-remote-queue summary::after {
+  content: "+";
+  margin-inline-start: auto;
+}
+
+.phone-remote-queue[open] summary::after {
+  content: "−";
+}
+
+.phone-remote-queue ol {
+  margin-block: 0 10px;
+  padding-inline-start: 23px;
+  max-height: 28dvh;
+  overflow: auto;
+}
+
+.phone-remote-queue li {
+  padding: 4px;
+}
+
+.phone-remote-queue li[aria-current="true"] {
+  color: var(--primary);
+  font-weight: 730;
+}
+
+.phone-remote-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: grid;
+  gap: 8px;
+  margin: auto -16px 0;
+  padding: 8px 16px max(12px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border);
+  background: var(--background);
+}
+
+.phone-remote-seek {
+  display: grid;
+  grid-template-columns: auto auto;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.82rem;
+}
+
+.phone-remote-seek span:last-child {
+  justify-self: end;
+}
+
+.phone-remote-seek input {
+  grid-column: 1 / -1;
+}
+
+.phone-remote input[type="range"] {
+  width: 100%;
+  min-height: 34px;
+  margin: 0;
+  accent-color: var(--primary);
+}
+
+.phone-remote-transport {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr) 1.2fr repeat(2, 1fr);
+  gap: 5px;
+  align-items: center;
+}
+
+.phone-remote-transport button,
+.party-remote-tracks button {
+  display: grid;
+  position: relative;
+  min-width: 44px;
+  min-height: 48px;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--foreground);
+  background: var(--muted);
+}
+
+.phone-remote-transport button:disabled,
+.device-playback-controls button:disabled,
+.party-remote-tracks button:disabled {
+  opacity: 0.5;
+}
+
+.phone-remote-transport .phone-remote-play {
+  min-height: 64px;
+  border-color: var(--primary);
+  color: var(--primary-foreground);
+  background: var(--primary);
+}
+
+.phone-remote-transport small {
+  position: absolute;
+  font-size: 8px;
+  font-weight: 800;
+  inset-block-start: 18px;
+}
+
+.phone-remote-volume,
+.party-remote-search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted-foreground);
+}
+
+.phone-remote-volume svg,
+.party-remote-search svg {
+  flex: 0 0 auto;
+}
+
+.party-remote-search {
+  padding-inline: 13px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.party-remote-search input {
+  width: 100%;
+  min-height: 48px;
+  border: 0;
+  outline-offset: -2px;
+  color: var(--foreground);
+  background: transparent;
+}
+
+.party-remote-tracks {
+  display: grid;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.party-remote-tracks li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 65px;
+  padding-block: 5px;
+  border-bottom: 1px solid var(--border);
+}
+
+.party-remote-tracks li strong,
+.party-remote-tracks li small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.party-remote-feedback {
+  position: sticky;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  margin: auto 0 12px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  color: var(--primary-foreground);
+  background: var(--primary);
+}

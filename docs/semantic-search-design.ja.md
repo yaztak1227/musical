@@ -6,6 +6,8 @@ Musical の MCP client が、曲名の完全一致だけでなく、保存済み
 
 検索要求ごとに全歌詞をmodelへ入力せず、事前計算したembeddingを永続cacheとmemoryから再利用する。
 
+埋め込み歌詞が空の曲では、スキャン時に音源と同名の外部 LRC から時刻とメタデータを除いた本文を保存する。再スキャンまたは自動更新で LRC の追加・変更・削除を取り込み、本文が変わった曲の検索インデックスを更新する。
+
 ## 責務
 
 - Rust backendがlibrary database、embedding model、search index、query cacheを所有する。

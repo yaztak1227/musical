@@ -46,7 +46,7 @@ Tauri アプリ版では、`getBackendMediaSrc(filePath)` でローカルファ�
 
 基本の `visualizer-canvas` には波、スペクトラム、サークル、山脈、カラーフロー、VU メーターの Canvas 2D callback を渡す。オーロラは `visualizer-aurora-canvas`、スターフィールドは `visualizer-starfield-canvas`、DNA 螺旋は `visualizer-helix-canvas`、ワープホールは `visualizer-warp-hole-canvas` の WebGL adapter を、選択時の dynamic import と Factory で生成する。import 中、constructor 失敗時、または WebGL が利用できない場合は base Canvas 2D callback を使う。モード変更や unmount の後に到着した stale load は adapter を直ちに dispose し、古い renderer が現行 surface を奪わない。ちびキャラオーケストラは通常ボタンに表示しない隠しモードとする。
 
-Player mode の画面 module は、アプリ起動直後の effect で非同期に事前ロードし、選曲や入口操作を待たず ready 状態へ反映する。現在曲の歌詞も選曲時に非同期取得しておき、Player mode を開く操作ではデータ取得を開始しない。取得済み module の component を直接描画し、`React.lazy` の初回解決による余分な Suspense fallback を挟まない。開閉 state は `PlayerExperience` 内へ隔離し、入口押下でlibrary controllerとライブラリ全体を同期再描画しない。押下時は `PlayerVisualizerLoadingOverlay` を同期描画し、2回の `requestAnimationFrame` 後に実体を mount して、Canvas初期化より先に少なくとも1フレームの操作応答を表示する。Canvas、音声解析、描画 loop などのビジュアライザ実体はこの mount 時に初めて生成する。画面 module の事前ロードが未完了の場合は同じ shell で `aria-busy` の進捗通知と閉じるボタン、Escape操作を提供する。Canvas 2D の基本実装は本体に含める一方、Three.js/WebGL の4実装は対象モード選択時にだけ dynamic import する。Chibi character、spectrum、orchestra、surf の画像URL群と画像デコードも該当表示が有効になるまで遅延する。
+Player mode の画面 module は、アプリ起動直後の effect で非同期に事前ロードし、選曲や入口操作を待たず ready 状態へ反映する。現在曲の歌詞も選曲時に非同期取得しておき、Player mode を開く操作ではデータ取得を開始しない。取得済み module の component を直接描画し、`React.lazy` の初回解決による余分な Suspense fallback を挟まない。開閉 state は `PlayerExperience` 内へ隔離し、入口押下でlibrary controllerとライブラリ全体を同期再描画しない。押下時は `PlayerVisualizerLoadingOverlay` を同期描画し、通常は2回の `requestAnimationFrame` 後に本体を表示する。WebView が描画を保留した場合は250 ms 後にフレーム待ちを解除する。モジュールを読み込むまでは準備画面を維持し、閉じるとタイマーと描画予約を取り消す。Canvas、音声解析、描画 loop などのビジュアライザ実体はこの mount 時に初めて生成する。画面 module の事前ロードが未完了の場合は同じ shell で `aria-busy` の進捗通知と閉じるボタン、Escape操作を提供する。Canvas 2D の基本実装は本体に含める一方、Three.js/WebGL の4実装は対象モード選択時にだけ dynamic import する。Chibi character、spectrum、orchestra、surf の画像URL群と画像デコードも該当表示が有効になるまで遅延する。
 
 Player mode入口は共通のリップルclassを付けず、active時も位置とscaleを変えない。transitionも無効化し、hoverの色、枠、focus-visibleによる静的フィードバックだけを残す。
 
@@ -67,7 +67,11 @@ Mode registry の各エントリは `id`、locale key、icon、`canvas2d`/`webgl
 
 カラーフロー（内部モードID `ink`）は、周波数域を低域から高域まで連続する5ブロックへ分け、各ブロックを中央へ集まる1つの大きな半透明の雫として描く。各ブロックでは含まれる周波数値を合計してサンプル数と最大値で正規化し、attack 0.16秒、release 0.48秒の時定数を持つ指数平滑化を適用する。小さいenergyも非線形に持ち上げ、各雫の半径、縦横比、中心位置へ異なる位相で反映することで、音楽再生中は5つの雫が周波数帯ごとに明確に呼吸して揺れる。形状は18点へ小さな低周波の周期変形を加えた閉曲線とし、丸みを保ちながら滑らかに揺らぐ。外側は外縁のalphaをゼロまで落とした広いblurのhalo、内側は弱いblurと低輝度の細い外周で形を読める半透明面として描き分ける。隣接ブロックの雫が近接する箇所だけ、両者の中間色で短いレンズ状の半透明膜を描き、接触して共鳴する関係を示す。小さな光球、点状の接点光、点状の明滅、直線状の境界ハイライトは描かず、色面どうしの境界がにじみながら呼吸する様子を主役にする。
 
-DNA 螺旋は縦軸を時間履歴として扱う。専用 WebGL は低音から高音までを8帯域へ要約した32履歴、Canvas 2D fallback は24帯域×42履歴を使い、横線1本を1時点の周波数スナップショットとして追加する。どちらも新しい横線を下側、古い横線を上側へ配置し、各帯域の強度を線分の明度と太さへ反映する。専用 WebGL シェーダーは中央と左右の二重螺旋へ、奥行きを感じる半透明の霧、その中を走る水平光条、250〜450個相当の微粒子、40〜80本相当の短い尾、同時に2〜4本読める外向き波面を単一描画パスで合成する。各螺旋の背骨は6本、各横桟は3本の細い発光繊維束で構成し、安定seedによる低周波wanderとfine flutterで連続性を保ったまま個別に揺らす。繊維ごとに割り当てた帯域のenergyと正のriseを揺れ幅・明度へ反映し、横桟は低域から高域までAuroraと同じ8 stop paletteを全域使用する。低エネルギー時は横桟と粒子に最低輝度を持たせ、波面は8帯域×32履歴の正の時間差分に対する感度を上げる。静止ノイズを音声反応として増幅せず、履歴とともに発生位置が上昇する時間軸を維持する。高輝度の芯と広い低輝度の霞を shader 内で作り、色相保存型highlight圧縮の後に最終RGBを0.88、alphaを0.84以下へclampし、追加の bloom pass は使わない。Canvas 2D fallback は従来の二重螺旋の線描を維持する。
+DNA 螺旋は中央に縦の二重螺旋を1本描く。低音で幅が変わり、高音で粒子が光り、音の立ち上がりで波面が左右へ広がりながら上る。解析フレーム間の8帯域それぞれの立ち上がりで、低域は下寄り、高域は上寄りの輪郭から細い光の筋が左右へ伸びる。立ち上がりが強いほど速く遠くまで届き、余韻も長く残る。持続音では光の筋が徐々に消え、一時停止と低モーション時は追加の放射を止める。専用WebGLはオーロラの揺らぎと8色の補間を横方向の光の筋に使う。8帯域の履歴32回分を補間し、輪郭と周囲の光を別々に調整する。RGBの上限は0.88、アルファの上限は0.84。Canvas 2D も同じ立ち上がり判定を使い、強さに応じて曲線状の筋を伸ばす。
+
+- 通常は58 msごとに直近の強度を下側に追加する。WebGLでは隣接する履歴の間を補間し、音の強まりを上方へ送る。各帯域の強度と増加量で光の筋の明るさと長さが変わる。
+- 2本の曲線が交互に手前と奥に回り、各曲線の奥に淡い層を重ねる。音が強くなると、その帯域の位置から左右へ波面が広がる。高音の変化は上方と外側に漂う粒子の発光を強める。
+- Canvas 2Dでは左右へ移動する波面を簡略化して描く。低モーション時は波面を省く。
 
 ワープホールは画面中央より左の小さなほぼ黒い消失孔へ向け、`log(radius)` による強い遠近圧縮で、8群以上の螺旋リボンを複数の奥行きから収束させる。
 各リボン群は渦の周囲で位相と曲率をずらし、鋭い発光端から片側へ長く減衰する半透明のオーロラベールと柔らかなハローを重ねる。内部はカーテン座標を可変密度のcellへ分け、fragmentごとに最寄り3 cellだけを評価するprocedural fine/hair fieldで構成する。各cellの安定hashから低周波wander、中周波drift、fine flutter、開始・終了深度を合成し、密度自体も長周期で変調する。これにより高周波noiseで点線化せず、集散しながら霞へ消える多数の独立した長い連続線として描く。全配色でAuroraと同じ細密フィラメント、幅の異なるfold、低〜中輝度の半透明な面光を親ベールへ重ね、family間にも低alphaの共通mistを残す。オリジナルとアートワークは面光を広く残すmist、Themeはstandard、レインボーは非線形な色進行と細線を強めたrainbowプロファイルを使う。白混合は細いcoreへ限定し、彩度を上げたまま露出とalphaを制限して白飛びを避ける。
@@ -92,9 +96,9 @@ Canvas 2D fallback でも暗い中心、複数の螺旋、周波数連動光跡�
 
 - アプリ起動時の Player mode 画面 module の事前ロードでは、Canvas、音声解析、描画 loop を生成せず、Three.js/WebGL 実装と character asset module も取得しない。専用 WebGL module は該当モード選択時、character asset module は該当 Chibi/Orchestra 表示が有効になった時だけ取得する。dynamic import 中は基本 Canvas 2D fallback を表示し、WebGL 初期化完了後に専用 canvas へ切り替える
 - 専用 WebGL renderer が有効なオーロラ/スターフィールド/DNA 螺旋/ワープホールでは、背面の基本 Canvas 2D canvas をモード開始時に一度だけ消去する。以後は専用 canvas だけを更新し、透明な基本 canvas の `setTransform`、全面 `clearRect`、composite state 更新を毎フレーム繰り返さない。WebGL 初期化に失敗した場合はこの省略を行わず、従来の Canvas 2D fallback をそのまま描画する
-- WebGL canvas の論理サイズは `ResizeObserver` で保持し、描画中は DPR の変更だけを確認する。renderer と、オーロラ/スターフィールド/ワープホールで使う composer の resize は論理サイズまたは DPR が変わった時だけ行い、`uResolution` は物理解像度へ同期する。オーロラ/スターフィールド/ワープホールはDPR上限1.2、DNA螺旋はDPR上限1.0とする
+- WebGL canvas の論理サイズは `ResizeObserver` で保持し、描画中は DPR の変更だけを確認する。renderer と、オーロラ/スターフィールド/ワープホールで使う composer の resize は論理サイズまたは DPR が変わった時だけ行い、`uResolution` は物理解像度へ同期する。オーロラ/スターフィールド/ワープホール/DNA螺旋のDPR上限は1.2とする
 - オーロラ/スターフィールド/ワープホールの全画面quadとbloomはdepth test/writeを使わないため、renderer、composerの2 target、bloomのbright/blur targetにdepth bufferを割り当てない。ワープホールは `RenderPass → UnrealBloomPass → OutputPass → highlight/alpha limiter` を使い、最終passで白飛びとalphaを制御する。DNA螺旋だけはshader内で発光を完結する単一描画パスとする
-- オーロラの5フレーム履歴、スターフィールドの帯域/方向別 energy、DNA 螺旋の周波数履歴は固定長 typed buffer へ上書きする。ワープホールの20ブロック×32履歴は5 RGBA texel×32行の固定長 `DataTexture` buffer を in-place で移動し、描画経路で新しい配列を確保しない。fragment shaderは現在行と過去行の各5 texelを一度ずつ読み、従来の重複sampleを避ける。履歴と palette の配列 uniform は内容が変化したフレームだけ upload する。palette の補間値と履歴の oldest→newest 順を維持する。DNA 螺旋は各 fragment から十分離れた螺旋層と結節光条、ワープホールはカーテンから十分離れたfamilyのFBMとstrand評価を早期終了する
+- オーロラの5フレーム履歴、スターフィールドの帯域/方向別 energy、DNA 螺旋の周波数履歴は固定長 typed buffer へ上書きする。ワープホールの20ブロック×32履歴は5 RGBA texel×32行の固定長 `DataTexture` buffer を in-place で移動し、描画経路で新しい配列を確保しない。fragment shaderは現在行と過去行の各5 texelを一度ずつ読み、従来の重複sampleを避ける。履歴と palette の配列 uniform は内容が変化したフレームだけ upload する。palette の補間値と履歴の oldest→newest 順を維持する。DNA 螺旋は光が届かない外縁の計算を省略し、ワープホールはカーテンから十分離れたfamilyのFBMとstrand評価を早期終了する
 - ワープホールの終了時は `ResizeObserver` と context listener を解除し、geometry、history texture、material、composer、bloom、highlight/alpha pass、rendererを破棄する。context復帰時は同じresourceを再利用し、履歴とpaletteを次の描画で再転送する
 - オーロラは `uRainbow` が0または1であることを使い、選択されていない配色側の FBM envelope、rainbow 専用 hair/strand だけを評価しない。Theme/レインボーは従来と同じ `mix` の端点式と最終 RGBA を保ち、オリジナル/アートワークだけは `uMist` による霧調の tone を適用する。スターフィールドは `presence == 0` または `rayHalo == 0` で全寄与が厳密にゼロとなる星候補だけを早期終了する。星数、速度、軌跡、色、bloom は変更しない
 - live 描画 loop は画像 ref を毎フレーム読むため、ちびキャラ画像の load 完了だけでは loop と `ResizeObserver` を再生成しない。idle の一回描画では画像 load ごとの再描画を維持する
@@ -114,7 +118,7 @@ PlayerBar のキューとプレイヤーモード入口は可変幅オプショ�
 
 オーロラの描画パラメータは `mist / standard / rainbow` の3プロファイルに分ける。オリジナルとアートワークは `mist` とし、狭いフィラメントと ridge core の寄与、白混合、露出、bloom strength を抑え、面光と curtain halo、空間的に低周波な atmospheric glow を相対的に残す。これにより色相と音声連動形状を維持しつつ、中央が白い面へ飽和せず、淡い色のカーテンが半透明の霞へ溶ける。Artwork の色抽出が Theme palette へ fallback した場合も、選択モードを基準に `mist` を維持する。Theme は `standard` として従来の非レインボー描画を保つ。レインボーは細いストランドと不規則な下端を優先する専用の `rainbow` とし、従来の露出と bloom を保つ。レインボーの周波数履歴は約48 ms間隔で更新し、5帯域のエネルギーを上端位置、ストランド長、輝度へ強く反映する。Canvas 2D fallback でも `mist` の加算 alpha、白混合、ridge alpha を下げ、面と線の blur 半径を広げる。
 
-選択した通常モードは `musical.visualizerMode`、配色は `musical.visualizerPalette` として `localStorage` に保存する。ちびキャラオーケストラは Chibi mode ボタンのダブルクリック/ダブルタップで切り替え、通常モードとしては保存しない。`prefers-reduced-motion: reduce` の場合、山脈、オーロラ、スターフィールド、DNA 螺旋、ワープホール、カラーフローの移動速度や描画要素数を減らす。カラーフローは5個の色面と周波数ブロック連動の膨縮を維持しつつ、基準点の周囲を漂う移動と形状変形を停止する。DNA 螺旋では粒子と水平光条、ワープホールでは回転、カーテンの移動速度、hairの揺れ幅、bloomを抑える。ワープホールの8親螺旋、可変密度cell hair field、20ブロック×32履歴、消失点への収束は低モーション時も維持する。オーロラとスターフィールドの bloom 強度を抑え、スターフィールドでは光跡長と衝撃波の強さも下げる。
+選択した通常モードは `musical.visualizerMode`、配色は `musical.visualizerPalette` として `localStorage` に保存する。ちびキャラオーケストラは Chibi mode ボタンのダブルクリック/ダブルタップで切り替え、通常モードとしては保存しない。`prefers-reduced-motion: reduce` の場合、山脈、オーロラ、スターフィールド、DNA 螺旋、ワープホール、カラーフローの移動速度や描画要素数を減らす。カラーフローは5個の色面と周波数ブロック連動の膨縮を維持しつつ、基準点の周囲を漂う移動と形状変形を停止する。DNA 螺旋では回転と光の筋の密度、低音による幅の変化、波面と粒子の発光、ワープホールでは回転、カーテンの移動速度、hairの揺れ幅、bloomを抑える。ワープホールの8親螺旋、可変密度cell hair field、20ブロック×32履歴、消失点への収束は低モーション時も維持する。オーロラとスターフィールドの bloom 強度を抑え、スターフィールドでは光跡長と衝撃波の強さも下げる。
 
 overlay 内の背景、アートワーク背景、装飾レイヤー、Canvas、vignette、操作 UI、closeボタンは、Chromium と Tauri WebView の stacking context 差で Canvas が親背景の背面へ回らないよう、すべて非負の `z-index` で順序を明示する。Canvas は背景レイヤーより前、vignette と操作 UI より後ろに配置し、Canvasと装飾レイヤーは `pointer-events: none` とする。closeボタンは操作UIより上の最前面へ置き、透明なcontentやCanvasにクリックを遮らせない。
 
@@ -294,7 +298,9 @@ sequenceDiagram
 - ブラウザ版で overlay 全体の screenshot hash を時間を空けて比較し、Canvas 内部だけでなく最終合成結果も変化する
 - オーロラ/スターフィールド/DNA 螺旋/ワープホールの WebGL 描画中は、モード開始時の消去後に基本 Canvas 2D canvas の `clearRect` 回数が増えない
 - 960×540、DPR 1 の固定条件でDNA 螺旋の8帯域を1つずつ単独入力し、全帯域が異なる反応位置または形状を持つ。ワープホールは20ブロック、5飛び石集合、各集合4サンプル、group 0が0/5/10/15を読む契約を検査し、単一block pulseでも対応groupの長いhair fieldの反応が残る。さらに低域、中低域、中高域、高域をそれぞれ持続入力した4画像が異なるfingerprintを持ち、構造、面光、線運動、線上shimmerの役割分担を維持する。各群は可変密度cell fieldから最寄り3 cellを評価するAA済みの連続hairを維持し、太い2本だけの主流、固定本数の等間隔線、画面全体の無関係な破線へ戻さない
-- DNA 螺旋とワープホールを 0 ms / 250 ms（DNA 螺旋は加えて 500 ms）で撮影し、粒子、光条、波面、リボンに付着するスパイクが同一要素として追跡できる距離だけ移動する。ワープホールの履歴立ち上がりは外周から消失孔へ移動する
+- DNA 螺旋とワープホールを 0 ms / 250 ms（DNA 螺旋は加えて 500 ms）で撮影し、螺旋の交差部、粒子、波面、リボンに付着するスパイクが同一要素として追跡できる距離だけ移動する。ワープホールの履歴立ち上がりは外周から消失孔へ移動する
+- DNA 螺旋の中央には全高の85%を超える範囲に光があり、左右の同じ幅の領域は中央より暗い。回転を止めて1帯域に短い入力を与え、上方と外側に移動した波面が無音時より明るいことを確認する。
+- DNA 螺旋の回転を止めて中程度と強い立ち上がりを与え、強い入力ほど左右の外側まで光の筋が届くことを確認する。音量を維持したまま余韻を待ち、光の筋が収まることも確認する。一時停止と低モーション時は放射を抑える。
 - DNA 螺旋とワープホールの黒背景合成画像は輝度 p99 を0.78以下、輝度0.95超の画素を全体の0.10%以下に保つ。ワープホールは解析露出1.65と出力alpha 0.84を上限とし、解析ハローを輝度0.34未満へ付与せず、strength 0.31以下、radius 0.62以下相当とする
 - 固定 bucket、固定時刻、固定 palette で変更前後の WebGL canvas RGBA を比較し、スターフィールドは通常/低モーション、active/idle、横長/縦長、DPR 1/1.2 で画素が一致する。ワープホールはAuroraと同じRainbow 8 stopから6以上の色相分布を維持する。Original、Theme、Artworkでは選択時のpalette値を個別に検査し、同じ描画インスタンスへ異なるpaletteを描画間引き時間内に渡したときも、その主成分が直後の出力色へ反映される
 - オリジナル/アートワークは霧調の基準画像と比較し、高輝度 clip と near-white 面積が旧基準より減り、色付きの半透明カーテンが消失していないことを確認する

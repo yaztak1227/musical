@@ -21,6 +21,20 @@ export function createPlaylist(name: string) {
   return backendInvoke<LibrarySnapshot>("create_playlist", { name });
 }
 
+export function createPlaylistWithTracks(name: string, trackIds: EntityId[]) {
+  return backendInvoke<LibrarySnapshot>("create_playlist_with_tracks", { name, trackIds: trackIds.map(String) });
+}
+
+export type DeletedPlaylist = { archiveId: string; name: string; trackCount: number };
+
+export function listDeletedPlaylists() {
+  return backendInvoke<DeletedPlaylist[]>("list_deleted_playlists");
+}
+
+export function restoreDeletedPlaylist(archiveId: string) {
+  return backendInvoke<LibrarySnapshot>("restore_deleted_playlist", { archiveId });
+}
+
 export function addTrackToPlaylist(playlistId: string | number, trackId: string | number) {
   return backendInvoke<LibrarySnapshot>("add_track_to_playlist", { playlistId, trackId });
 }

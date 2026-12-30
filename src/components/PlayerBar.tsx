@@ -1,13 +1,14 @@
-import { type CSSProperties, forwardRef, type KeyboardEvent, type RefObject, useEffect, useEffectEvent, useId, useImperativeHandle, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, ListMusic, Maximize2, Pause, Play, Repeat, Repeat1, Shuffle, Volume2, VolumeX } from "lucide-react";
+import { type CSSProperties, type KeyboardEvent, type Ref, type RefObject, useEffect, useEffectEvent, useId, useImperativeHandle, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, ListMusic, Maximize2, Minimize2, Pause, Play, Repeat, Repeat1, Shuffle, Trash2, Volume2, VolumeX } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
 import { Toggle } from "@/components/ui/toggle";
 import type { TranslationKey } from "@/i18n";
-import type { PlaybackSource, Track } from "@/types/audio";
+import type { EntityId, PlaybackSource, Track } from "@/types/audio";
 import type { RepeatMode } from "@/types/app";
 import { formatSeconds, formatTrackDuration, getTrackDurationSeconds } from "@/lib/formatUtils";
 import { getAudioErrorMessage, getArtworkSrc, getPlaylistArtworkSrc, localizeLibraryText } from "@/lib/libraryUtils";
+import type { PlaybackOptions } from "@/features/playback/infrastructure/playbackStorage";
 
 type TFunction = (key: TranslationKey, values?: Record<string, string | number>) => string;
 
@@ -24,13 +25,24 @@ export type PlayerBarHandle = {
 const developmentPerformanceMeasureLimit = 500_000;
 
 type PlayerBarProps = {
+  ref?: Ref<PlayerBarHandle>;
   audioRef: RefObject<HTMLAudioElement | null>;
+  primaryAudioRef: RefObject<HTMLAudioElement | null>;
+  secondaryAudioRef: RefObject<HTMLAudioElement | null>;
   currentTrack: Track | null;
+  currentTrackIndex: number;
+  initialVolume?: number;
+  getScheduledPosition: () => number | null;
+  getScheduledDuration: () => number | null;
+  isScheduledPlayback: () => boolean;
+  isMiniPlayer: boolean;
   isPlaying: boolean;
   isRemoteSynced: boolean;
   isShuffle: boolean;
   isTauriRuntime: boolean;
   playbackError: string | null;
+  playbackGain: number;
+  playbackOptions: PlaybackOptions;
   playbackSource: PlaybackSource | null;
   queueLength: number;
   queueTracks: Track[];
@@ -40,25 +52,45 @@ type PlayerBarProps = {
   onEnded: () => void;
   onNextTrack: () => void;
   onPlaybackError: (message: string) => void;
-  onPlayingChange: (isPlaying: boolean) => void;
+  onPlaybackOptionsChange: (options: PlaybackOptions) => void;
+  onPlayQueueTrack: (track: Track, index: number) => void;
+  onMoveQueueTrack: (from: number, to: number) => void;
+  onRemoveQueueTrack: (index: number) => void;
+  onSaveQueue: (trackIds: EntityId[], name: string) => Promise<boolean>;
   onPreviousTrack: () => void;
   onSeek: (nextTime: number) => void;
   onSelectCurrentSource: () => void;
   onShuffleChange: (isShuffle: boolean) => void;
   onTogglePlayback: () => void;
+  onToggleMiniPlayer: () => void;
+  onSleepTimerChange: (minutes: number | "album" | null) => void;
+  onScheduledSeek: (time: number) => void;
+  onScheduledVolumeChange: (volume: number) => void;
+  sleepTimer: { type: "time"; deadline: number; minutes: number } | { type: "album" } | null;
   onOpenVisualizer: () => void;
   onVolumeChange: (nextVolume: number) => void;
 };
 
-export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function PlayerBar(
+export function PlayerBar(
   {
+    ref,
     audioRef,
+    primaryAudioRef,
+    secondaryAudioRef,
     currentTrack,
+    currentTrackIndex,
+    initialVolume = 0.85,
+    getScheduledPosition,
+    getScheduledDuration,
+    isScheduledPlayback,
+    isMiniPlayer,
     isPlaying,
     isRemoteSynced,
     isShuffle,
     isTauriRuntime,
     playbackError,
+    playbackGain,
+    playbackOptions,
     playbackSource,
     queueLength,
     queueTracks,
@@ -68,29 +100,43 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
     onEnded,
     onNextTrack,
     onPlaybackError,
-    onPlayingChange,
+    onPlaybackOptionsChange,
+    onPlayQueueTrack,
+    onMoveQueueTrack,
+    onRemoveQueueTrack,
+    onSaveQueue,
     onPreviousTrack,
     onSeek,
     onSelectCurrentSource,
     onShuffleChange,
     onTogglePlayback,
+    onToggleMiniPlayer,
+    onSleepTimerChange,
+    onScheduledSeek,
+    onScheduledVolumeChange,
+    sleepTimer,
     onOpenVisualizer,
     onVolumeChange,
-  },
-  ref,
+  }: PlayerBarProps,
 ) {
   const currentTimeRef = useRef(0);
   const durationRef = useRef(0);
   const hasRequestedEndedRef = useRef(false);
+  const pendingAudioSeek = useRef<number | null>(null);
+  const draggedQueueIndex = useRef<number | null>(null);
   const lastTimeUpdateRef = useRef(0);
   const mobileOptionsDragStartRef = useRef<number | null>(null);
+  const queueToggleRef = useRef<HTMLButtonElement>(null);
   const queuePopoverId = useId();
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(() => getTrackDurationSeconds(currentTrack));
   const [isMobileOptionsOpen, setIsMobileOptionsOpen] = useState(false);
   const [isQueueHovered, setIsQueueHovered] = useState(false);
   const [isQueuePinnedOpen, setIsQueuePinnedOpen] = useState(false);
-  const [volume, setVolume] = useState(0.85);
+  const [queueSaveName, setQueueSaveName] = useState("");
+  const [isSavingQueue, setIsSavingQueue] = useState(false);
+  const [queueSaveStatus, setQueueSaveStatus] = useState<"saved" | "failed" | null>(null);
+  const [volume, setVolume] = useState(initialVolume);
   const effectiveDuration = duration || getTrackDurationSeconds(currentTrack);
   const seekProgress = effectiveDuration > 0 ? Math.min(100, Math.max(0, (currentTime / effectiveDuration) * 100)) : 0;
   const currentSourceTitle = playbackSource?.type === "playlist"
@@ -124,27 +170,34 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
   }
 
   function seekTo(nextTime: number, _source = "programmatic") {
-    const boundedTime = Math.max(0, Math.min(nextTime, effectiveDuration || 0));
+    const audio = audioRef.current;
+    const loadedDuration = audio && Number.isFinite(audio.duration) ? audio.duration : 0;
+    const isDeferred = isTauriRuntime && currentTrack?.filePath && !loadedDuration;
+    const boundedTime = Math.max(0, Math.min(nextTime, isDeferred ? nextTime : loadedDuration || effectiveDuration || nextTime));
 
     currentTimeRef.current = boundedTime;
     setCurrentTime(boundedTime);
+    if (boundedTime < (loadedDuration || effectiveDuration)) hasRequestedEndedRef.current = false;
 
-    const audio = audioRef.current;
+    onScheduledSeek(boundedTime);
     if (audio && isTauriRuntime && currentTrack?.filePath) {
-      audio.currentTime = boundedTime;
+      if (audio.readyState >= 1) audio.currentTime = boundedTime;
+      else pendingAudioSeek.current = boundedTime;
     }
   }
 
   function changeVolume(nextVolume: number) {
     const boundedVolume = Math.min(1, Math.max(0, nextVolume));
     setVolume(boundedVolume);
+    onScheduledVolumeChange(boundedVolume);
     if (audioRef.current) {
-      audioRef.current.volume = boundedVolume;
+      audioRef.current.volume = boundedVolume * playbackGain;
     }
   }
 
   function resetPosition() {
     hasRequestedEndedRef.current = false;
+    pendingAudioSeek.current = null;
     publishPosition(0, getTrackDurationSeconds(currentTrack));
   }
 
@@ -159,8 +212,7 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
   }
 
   function requestEndedIfAudioIsComplete(audio: HTMLAudioElement) {
-    const audioDuration = getAudioDuration(audio);
-    if (audio.ended || (audioDuration > 0 && audio.currentTime >= audioDuration - 0.2)) {
+    if (audio.ended || (Number.isFinite(audio.duration) && audio.currentTime > audio.duration)) {
       requestEnded();
       return true;
     }
@@ -187,7 +239,7 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
 
   function handleSeekSliderChange(value: number[]) {
     const nextTime = value[0] ?? 0;
-    seekTo(nextTime, "seek-slider");
+    if (isRemoteSynced) seekTo(nextTime, "seek-slider");
     onSeek(nextTime);
   }
 
@@ -217,7 +269,14 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
   useImperativeHandle(
     ref,
     () => ({
-      getCurrentTime: () => currentTimeRef.current,
+      getCurrentTime: () => {
+        const scheduledTime = getScheduledPosition();
+        if (scheduledTime !== null) return scheduledTime;
+        const audio = audioRef.current;
+        return isTauriRuntime && audio && audio.readyState >= 1 && pendingAudioSeek.current === null
+          ? audio.currentTime
+          : currentTimeRef.current;
+      },
       getVolume: () => volume,
       resetPosition,
       seekTo,
@@ -225,14 +284,14 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
       stepVolume: (delta: number) => changeVolume(volume + delta),
       toggleMute: () => changeVolume(volume > 0 ? 0 : 0.85),
     }),
-    [currentTrack, effectiveDuration, isTauriRuntime, volume],
+    [currentTrack, effectiveDuration, getScheduledPosition, isTauriRuntime, onScheduledSeek, onScheduledVolumeChange, playbackGain, volume],
   );
 
   useEffect(() => {
     if (audioRef.current) {
-      audioRef.current.volume = volume;
+      audioRef.current.volume = volume * playbackGain;
     }
-  }, [audioRef, volume]);
+  }, [audioRef, currentTrack?.id, playbackGain, volume]);
 
   useEffect(() => {
     resetPosition();
@@ -242,18 +301,23 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
     ) {
       performance.clearMeasures();
     }
-  }, [currentTrack]);
+  }, [currentTrack?.id, currentTrack?.filePath]);
 
   const handleAudioLoadedMetadata = useEffectEvent(() => {
     const audio = audioRef.current;
-    if (!audio) return;
+    if (!audio || isScheduledPlayback()) return;
     const nextDuration = Number.isFinite(audio.duration) ? audio.duration : getTrackDurationSeconds(currentTrack);
+    if (pendingAudioSeek.current !== null) {
+      audio.currentTime = Math.min(pendingAudioSeek.current, nextDuration || pendingAudioSeek.current);
+      pendingAudioSeek.current = null;
+      currentTimeRef.current = audio.currentTime;
+    }
     publishPosition(currentTimeRef.current, nextDuration);
   });
 
   const handleAudioTimeUpdate = useEffectEvent(() => {
     const audio = audioRef.current;
-    if (!audio) return;
+    if (!audio || isScheduledPlayback()) return;
 
     const now = performance.now();
     currentTimeRef.current = audio.currentTime;
@@ -268,37 +332,36 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
   });
 
   const handleAudioEnded = useEffectEvent(() => {
-    requestEnded();
+    if (!isScheduledPlayback()) requestEnded();
   });
 
   const handleAudioError = useEffectEvent(() => {
     const audio = audioRef.current;
-    if (!audio) return;
-    onPlayingChange(false);
+    if (!audio?.getAttribute("src") || isScheduledPlayback()) return;
     onPlaybackError(getAudioErrorMessage(audio, currentTrack));
   });
 
   useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
-
-    const handleLoadedMetadata = () => handleAudioLoadedMetadata();
-    const handleTimeUpdate = () => handleAudioTimeUpdate();
-    const handleEnded = () => handleAudioEnded();
-    const handleError = () => handleAudioError();
-
-    audio.addEventListener("loadedmetadata", handleLoadedMetadata);
-    audio.addEventListener("timeupdate", handleTimeUpdate);
-    audio.addEventListener("ended", handleEnded);
-    audio.addEventListener("error", handleError);
+    const elements = [primaryAudioRef.current, secondaryAudioRef.current].filter((audio) => audio !== null);
+    const forActiveAudio = (handle: () => void) => (event: Event) => {
+      if (event.currentTarget === audioRef.current) handle();
+    };
+    const listeners = [
+      ["loadedmetadata", forActiveAudio(handleAudioLoadedMetadata)],
+      ["timeupdate", forActiveAudio(handleAudioTimeUpdate)],
+      ["ended", forActiveAudio(handleAudioEnded)],
+      ["error", forActiveAudio(handleAudioError)],
+    ] as const;
+    for (const audio of elements) {
+      for (const [name, handler] of listeners) audio.addEventListener(name, handler);
+    }
 
     return () => {
-      audio.removeEventListener("loadedmetadata", handleLoadedMetadata);
-      audio.removeEventListener("timeupdate", handleTimeUpdate);
-      audio.removeEventListener("ended", handleEnded);
-      audio.removeEventListener("error", handleError);
+      for (const audio of elements) {
+        for (const [name, handler] of listeners) audio.removeEventListener(name, handler);
+      }
     };
-  }, [audioRef]);
+  }, [audioRef, primaryAudioRef, secondaryAudioRef]);
 
   useEffect(() => {
     if (!isPlaying || !isTauriRuntime || !currentTrack?.filePath) return;
@@ -306,13 +369,19 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
     const timer = window.setInterval(() => {
       const audio = audioRef.current;
       if (!audio) return;
+      const scheduledTime = getScheduledPosition();
+      if (scheduledTime !== null) {
+        publishPosition(scheduledTime, getScheduledDuration() ?? getAudioDuration(audio));
+        return;
+      }
+      if (isScheduledPlayback()) return;
       const nextDuration = getAudioDuration(audio);
       publishPosition(audio.currentTime, nextDuration);
       requestEndedIfAudioIsComplete(audio);
     }, 250);
 
     return () => window.clearInterval(timer);
-  }, [audioRef, currentTrack, isPlaying, isTauriRuntime, onEnded]);
+  }, [audioRef, currentTrack, getScheduledDuration, getScheduledPosition, isPlaying, isScheduledPlayback, isTauriRuntime, onEnded]);
 
   useEffect(() => {
     if (!isPlaying || isRemoteSynced || (isTauriRuntime && currentTrack?.filePath)) return;
@@ -338,6 +407,7 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
         currentArtworkSrc ? "has-artwork-bg" : "",
         isPlaying ? "is-playing" : "",
         isQueueOpen ? "queue-popover-open" : "",
+        isMiniPlayer ? "is-mini-player" : "",
       ]
         .filter(Boolean)
         .join(" ")}
@@ -479,6 +549,13 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
       </div>
       <div
         className={isQueueOpen ? "queue-popover-wrap open" : "queue-popover-wrap"}
+        onKeyDown={(event) => {
+          if (event.key !== "Escape" || !isQueueOpen) return;
+          event.stopPropagation();
+          setIsQueueHovered(false);
+          setIsQueuePinnedOpen(false);
+          queueToggleRef.current?.focus();
+        }}
         onMouseEnter={() => setIsQueueHovered(true)}
         onMouseLeave={() => setIsQueueHovered(false)}
       >
@@ -491,28 +568,138 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
             setIsQueueHovered(false);
             setIsQueuePinnedOpen((value) => !value);
           }}
+          ref={queueToggleRef}
           type="button"
         >
           {t("player.queue")} / {t("player.queueCount", { count: queueLength })}
         </button>
         <div className="queue-popover" id={queuePopoverId} role="region" aria-label={t("player.queue")}>
+          {!isRemoteSynced && queueTracks.length > 0 ? (
+            <form className="queue-save-form" onSubmit={(event) => {
+              event.preventDefault();
+              if (isSavingQueue) return;
+              setIsSavingQueue(true);
+              setQueueSaveStatus(null);
+              void onSaveQueue(queueTracks.map((track) => track.id), queueSaveName || t("playlists.savedQueueName"))
+                .then((saved) => setQueueSaveStatus(saved ? "saved" : "failed"))
+                .catch(() => setQueueSaveStatus("failed"))
+                .finally(() => setIsSavingQueue(false));
+            }}>
+              <input aria-label={t("playlists.queueNamePrompt")} data-keyboard-scope="text"
+                onChange={(event) => setQueueSaveName(event.currentTarget.value)}
+                placeholder={t("playlists.savedQueueName")} value={queueSaveName} />
+              <button disabled={isSavingQueue} type="submit">{t("playlists.saveQueue")}</button>
+              {queueSaveStatus ? <span role="status">{t(queueSaveStatus === "saved" ? "playlists.saveSuccess" : "playlists.saveFailed")}</span> : null}
+            </form>
+          ) : null}
           <div className="queue-popover-list">
             {queueTracks.map((track, index) => {
-              const isCurrentTrack = currentTrack?.id === track.id;
+              const isCurrentTrack = currentTrackIndex === index;
+              const trackTitle = localizeLibraryText(track.title, t);
+              const labelValues = { track: trackTitle };
               return (
-                <div className={isCurrentTrack ? "queue-popover-row current" : "queue-popover-row"} key={track.id}>
+                <div
+                  className={isCurrentTrack ? "queue-popover-row current" : "queue-popover-row"}
+                  draggable={!isRemoteSynced}
+                  key={`${track.id}:${index}`}
+                  onDragEnd={() => { draggedQueueIndex.current = null; }}
+                  onDragOver={(event) => {
+                    if (draggedQueueIndex.current !== null) event.preventDefault();
+                  }}
+                  onDragStart={(event) => {
+                    draggedQueueIndex.current = index;
+                    event.dataTransfer.setData("text/plain", trackTitle);
+                    event.dataTransfer.effectAllowed = "move";
+                  }}
+                  onDrop={(event) => {
+                    const from = draggedQueueIndex.current;
+                    if (from === null) return;
+                    event.preventDefault();
+                    onMoveQueueTrack(from, index);
+                    draggedQueueIndex.current = null;
+                  }}
+                >
                   <span className="queue-track-index">{index + 1}</span>
-                  <span className="queue-track-copy">
-                    <strong>{localizeLibraryText(track.title, t)}</strong>
+                  <button
+                    className="queue-track-copy"
+                    aria-current={isCurrentTrack ? "true" : undefined}
+                    onClick={() => onPlayQueueTrack(track, index)}
+                    type="button"
+                  >
+                    <strong>{trackTitle}</strong>
                     <span>{localizeLibraryText(track.artist, t)}</span>
-                  </span>
+                  </button>
                   <span className="queue-track-duration">{formatTrackDuration(track)}</span>
+                  {!isRemoteSynced ? (
+                    <div className="queue-track-actions">
+                      <button aria-label={t("playlists.moveTrackUp", labelValues)} disabled={index === 0}
+                        onClick={() => onMoveQueueTrack(index, index - 1)} title={t("playlists.moveUp")} type="button">
+                        <ArrowUp aria-hidden="true" />
+                      </button>
+                      <button aria-label={t("playlists.moveTrackDown", labelValues)} disabled={index === queueLength - 1}
+                        onClick={() => onMoveQueueTrack(index, index + 1)} title={t("playlists.moveDown")} type="button">
+                        <ArrowDown aria-hidden="true" />
+                      </button>
+                      <button aria-label={t("playbackExtra.removeTrack", labelValues)}
+                        onClick={() => onRemoveQueueTrack(index)} title={t("playlists.remove")} type="button">
+                        <Trash2 aria-hidden="true" />
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               );
             })}
           </div>
+          {!isRemoteSynced ? (
+            <details className="queue-playback-settings">
+              <summary>{t("playbackExtra.settings")}</summary>
+              {isTauriRuntime ? (
+                <>
+                  <label>
+                    <input checked={playbackOptions.preloadNext} onChange={(event) => onPlaybackOptionsChange({ ...playbackOptions, preloadNext: event.target.checked })} type="checkbox" />
+                    {t("playbackExtra.gapless")}
+                  </label>
+                  <label>
+                    <input checked={playbackOptions.normalizeVolume} onChange={(event) => onPlaybackOptionsChange({ ...playbackOptions, normalizeVolume: event.target.checked })} type="checkbox" />
+                    {t("playbackExtra.normalize")}
+                  </label>
+                  <label>
+                    <input checked={playbackOptions.skipPlaybackErrors} onChange={(event) => onPlaybackOptionsChange({ ...playbackOptions, skipPlaybackErrors: event.target.checked })} type="checkbox" />
+                    {t("playbackExtra.skipErrors")}
+                  </label>
+                </>
+              ) : null}
+              <label>
+                {t("playbackExtra.sleepTimer")}
+                <select
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    onSleepTimerChange(value === "album" ? value : Number(value) || null);
+                  }}
+                  value={sleepTimer?.type === "album" ? "album" : sleepTimer?.minutes ?? ""}
+                >
+                  <option value="">{t("playbackExtra.timerOff")}</option>
+                  {[15, 30, 60, 90].map((minutes) => (
+                    <option key={minutes} value={minutes}>{t("playbackExtra.minutes", { count: minutes })}</option>
+                  ))}
+                  <option disabled={!currentTrack} value="album">{t("playbackExtra.albumsEnd")}</option>
+                </select>
+              </label>
+            </details>
+          ) : null}
         </div>
       </div>
+      {isTauriRuntime ? (
+        <button
+          aria-label={t(isMiniPlayer ? "playbackExtra.restorePlayer" : "playbackExtra.miniPlayer")}
+          className="mini-player-toggle"
+          onClick={onToggleMiniPlayer}
+          title={t(isMiniPlayer ? "playbackExtra.restorePlayer" : "playbackExtra.miniPlayer")}
+          type="button"
+        >
+          {isMiniPlayer ? <Maximize2 aria-hidden="true" /> : <Minimize2 aria-hidden="true" />}
+        </button>
+      ) : null}
       <Button
         aria-label={t("player.openVisualizerAccessible")}
         className="visualizer-open-icon-button icon-button"
@@ -527,4 +714,4 @@ export const PlayerBar = forwardRef<PlayerBarHandle, PlayerBarProps>(function Pl
       </Button>
     </section>
   );
-});
+}

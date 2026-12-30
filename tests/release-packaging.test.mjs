@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { verifyReleaseBundle } from "../scripts/verify-release-bundle.mjs";
+import tauriConfig from "../src-tauri/tauri.conf.json" with { type: "json" };
 
 const NOTICES = [
   "THIRD_PARTY_NOTICES.txt",
@@ -35,6 +36,168 @@ test("Windows release workflow starts the built app for an MCP bridge smoke test
     workflow,
     /npm run smoke:release-app -- --executable=src-tauri\/target\/release\/musical\.exe/,
   );
+});
+
+test("release workflow builds each platform's distribution bundles without duplicate compilation steps", async () => {
+  const [workflow, configSource] = await Promise.all([
+    readFile(path.join(process.cwd(), ".github", "workflows", "build-app.yml"), "utf8"),
+    readFile(path.join(process.cwd(), "src-tauri", "tauri.conf.json"), "utf8"),
+  ]);
+  const config = JSON.parse(configSource);
+
+  assert.equal(config.build.beforeBuildCommand, "npm run build");
+  assert.doesNotMatch(workflow, /run:\s+(?:npm run build|cargo check)\s*$/m);
+  assert.doesNotMatch(workflow, /\bnpm run tauri\b/);
+  assert.match(workflow, /run: cargo test --locked\s*$/m);
+  assert.match(workflow, /save-if: \$\{\{ github\.ref_type == 'branch' && github\.ref_name == github\.event\.repository\.default_branch \}\}/);
+
+  assert.match(workflow, /matrix\.platform\.name == 'macos'\s+run: npx --no-install tauri build --bundles app --config src-tauri\/tauri-updater\.generated\.conf\.json\s*$/m);
+  assert.match(workflow, /codesign --force --deep --sign -/);
+  assert.match(workflow, /codesign --verify --deep --strict/);
+  assert.match(workflow, /TAURI_SIGNING_PRIVATE_KEY: \$\{\{ secrets\.TAURI_SIGNING_PRIVATE_KEY \}\}/);
+  assert.match(workflow, /npx --no-install tauri build --bundles msi,nsis --config src-tauri\/tauri-updater\.generated\.conf\.json/);
+
+  assert.match(workflow, /matrix\.platform\.name == 'linux'\s+run: npx --no-install tauri build --config src-tauri\/tauri-updater\.generated\.conf\.json\s*$/m);
+  assert.match(workflow, /node scripts\/write-tauri-updater-config\.mjs src-tauri\/tauri-updater\.generated\.conf\.json \$\{\{ matrix\.platform\.name \}\}/);
+});
+
+const updaterEnv = {
+  ...process.env,
+  GITHUB_REPOSITORY: "fixture-org/fixture-repo",
+  GITHUB_REF_NAME: `v${tauriConfig.version}`,
+  TAURI_UPDATER_PUBKEY: "fixture-public-key",
+  TAURI_UPDATER_ENDPOINT: "",
+};
+
+function runUpdaterScript(script, args, env = {}) {
+  const result = spawnSync(process.execPath, [`scripts/${script}.mjs`, ...args], {
+    encoding: "utf8",
+    env: { ...updaterEnv, ...env },
+  });
+  assert.ifError(result.error);
+  return result;
+}
+
+test("updater build config uses platform endpoints and limits overrides to Windows", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "musical-updater-config-"));
+  const output = path.join(root, "updater.json");
+  const override = "https://updates.example.test/windows.json";
+
+  try {
+    for (const platform of ["macos", "windows", "linux"]) {
+      const result = runUpdaterScript("write-tauri-updater-config", [output, platform], {
+        TAURI_UPDATER_ENDPOINT: platform === "windows" ? "" : override,
+      });
+      assert.equal(result.status, 0, result.stderr);
+      const config = JSON.parse(await readFile(output, "utf8"));
+      assert.deepEqual(config.plugins.updater.endpoints, [
+        `https://github.com/${updaterEnv.GITHUB_REPOSITORY}/releases/latest/download/latest-${platform}.json`,
+      ]);
+      assert.equal(config.plugins.updater.pubkey, updaterEnv.TAURI_UPDATER_PUBKEY);
+      assert.equal(config.bundle.createUpdaterArtifacts, platform === "windows");
+      assert.deepEqual(config.bundle.linux, platform === "linux"
+        ? { rpm: { compression: { type: "zstd", level: 3 } } }
+        : undefined);
+    }
+
+    const custom = runUpdaterScript("write-tauri-updater-config", [output, "windows"], {
+      GITHUB_REPOSITORY: "",
+      TAURI_UPDATER_ENDPOINT: override,
+    });
+    assert.equal(custom.status, 0, custom.stderr);
+    const config = JSON.parse(await readFile(output, "utf8"));
+    assert.deepEqual(config.plugins.updater.endpoints, [override]);
+    assert.equal(config.plugins.updater.windows.installMode, "passive");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+const updaterVersion = tauriConfig.version;
+const updaterAssets = {
+  macos: { "darwin-aarch64": `Musical_${updaterVersion}_aarch64.app.tar.gz` },
+  windows: {
+    "windows-x86_64": `Musical_${updaterVersion}_x64-setup.exe`,
+    "windows-x86_64-msi": `Musical_${updaterVersion}_x64_en-US.msi`,
+  },
+  linux: {
+    "linux-x86_64-appimage": `Musical_${updaterVersion}_amd64.AppImage`,
+    "linux-x86_64-deb": `Musical_${updaterVersion}_amd64.deb`,
+    "linux-x86_64-rpm": `Musical-${updaterVersion}-1.x86_64.rpm`,
+  },
+};
+
+async function stageUpdaterAssets(directory, names) {
+  await Promise.all(names.flatMap((name) => [
+    writeFile(path.join(directory, name), "release payload"),
+    writeFile(path.join(directory, `${name}.sig`), `signature for ${name}\r\n`),
+  ]));
+}
+
+for (const [platform, assets] of Object.entries(updaterAssets)) {
+  test(`updater manifest publishes signed ${platform} assets by installer type`, async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "musical-updater-manifest-"));
+    const output = path.join(root, "manifests");
+
+    try {
+      await stageUpdaterAssets(root, Object.values(assets));
+      const result = runUpdaterScript("write-tauri-latest-json", [root, platform, output]);
+      assert.equal(result.status, 0, result.stderr);
+      const manifest = JSON.parse(await readFile(path.join(output, `latest-${platform}.json`), "utf8"));
+      assert.equal(manifest.version, updaterVersion);
+      assert.ok(Number.isFinite(Date.parse(manifest.pub_date)));
+      assert.deepEqual(manifest.platforms, Object.fromEntries(Object.entries(assets).map(([key, name]) => [
+        key,
+        {
+          signature: `signature for ${name}`,
+          url: `https://github.com/${updaterEnv.GITHUB_REPOSITORY}/releases/download/${updaterEnv.GITHUB_REF_NAME}/${encodeURIComponent(name)}`,
+        },
+      ])));
+      assert.deepEqual((await readdir(output)).sort(), platform === "windows"
+        ? ["latest-windows.json", "latest.json"]
+        : [`latest-${platform}.json`]);
+      if (platform === "windows") {
+        const legacy = JSON.parse(await readFile(path.join(output, "latest.json"), "utf8"));
+        assert.deepEqual(legacy, {
+          ...manifest,
+          platforms: { "windows-x86_64": manifest.platforms["windows-x86_64"] },
+        });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("updater manifest rejects misplaced, duplicate, wrong-version and unsigned assets", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "musical-invalid-updater-"));
+  const name = updaterAssets.macos["darwin-aarch64"];
+  const [wrongArch, wrongVersion] = [name.replace("aarch64", "x86_64"), name.replace(updaterVersion, "999.0.0")];
+
+  try {
+    await stageUpdaterAssets(root, [wrongArch]);
+    const run = (env) => runUpdaterScript("write-tauri-latest-json", [root, "macos"], env);
+    const assertFailure = (result, pattern) => {
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, pattern);
+    };
+
+    assertFailure(run(), /Expected exactly one \.app\.tar\.gz updater artifact/);
+    await rm(path.join(root, wrongArch));
+    await stageUpdaterAssets(root, [wrongVersion]);
+    assertFailure(run(), /Expected exactly one \.app\.tar\.gz updater artifact/);
+    await stageUpdaterAssets(root, [name]);
+    assertFailure(run(), /Expected exactly one \.app\.tar\.gz updater artifact/);
+    await rm(path.join(root, wrongVersion));
+    assertFailure(run({ GITHUB_REF_NAME: "v999.0.0" }), /does not match the Tauri version/);
+    await writeFile(path.join(root, `${name}.sig`), "  \r\n");
+    assertFailure(run(), /Empty updater signature/);
+    await rm(path.join(root, `${name}.sig`));
+    assertFailure(run(), /ENOENT.*\.sig/);
+    assert.ok(!(await readdir(root)).includes("latest-macos.json"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 function fixturePaths(bundleRoot, platform, layout) {

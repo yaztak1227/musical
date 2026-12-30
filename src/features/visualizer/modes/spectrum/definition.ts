@@ -94,6 +94,7 @@ function drawSpectrum(
   useOriginalColors: boolean,
   chibiImages?: ChibiSpectrumImages[],
   chibiMotion?: ChibiSpectrumMotionState,
+  mood = 0,
 ) {
   const barCount = spectrumBarCount;
   const gap = 5;
@@ -132,7 +133,7 @@ function drawSpectrum(
     context.fill();
   }
 
-  if (chibiImages?.length) drawChibiSpectrumCharacters(context, values, width, height, time, baseY, startX, barWidth + gap, chibiImages, chibiMotion);
+  if (chibiImages?.length) drawChibiSpectrumCharacters(context, values, width, height, time, baseY, startX, barWidth + gap, chibiImages, chibiMotion, mood);
 }
 
 function getChibiSpectrumPose(
@@ -233,6 +234,7 @@ function drawChibiSpectrumCharacters(
   spectrumStep: number,
   chibiImages: ChibiSpectrumImages[],
   chibiMotion?: ChibiSpectrumMotionState,
+  mood = 0,
 ) {
   const characterCount = chibiImages.length;
   const barsPerCharacter = spectrumBarCount / characterCount;
@@ -243,7 +245,9 @@ function drawChibiSpectrumCharacters(
   context.globalCompositeOperation = "source-over";
   for (let index = 0; index < characterCount; index += 1) {
     const bandStats = getFrequencyBandStats(values, index, characterCount);
-    const pose = getChibiSpectrumAnimatedPose(bandStats, index, time, chibiMotion);
+    const beatPose = getChibiSpectrumAnimatedPose(bandStats, index, time, chibiMotion);
+    const pose = mood < -0.2 && beatPose === "impact" ? "swing"
+      : mood > 0.2 && beatPose === "raised" && bandStats.average > 0 ? "swing" : beatPose;
     const image = chibiImages[index]?.[pose] ?? null;
     const firstBarIndex = index * barsPerCharacter;
     const lastBarIndex = (index + 1) * barsPerCharacter - 1;
@@ -418,7 +422,7 @@ function createRuntime(options: VisualizerModeRuntimeOptions = {}): VisualizerMo
       } else if (input.isIdle && !options.isChibiModeEnabled) {
         drawIdleSpectrum(input.context, input.width, input.height, input.palette, input.legacyOriginalHueCycle);
       } else {
-        drawSpectrum(input.context, input.values, input.width, input.height, input.time, peakValues, input.palette, input.legacyOriginalHueCycle, options.isChibiModeEnabled ? chibiImages : undefined, options.isChibiModeEnabled ? chibiMotion : undefined);
+        drawSpectrum(input.context, input.values, input.width, input.height, input.time, peakValues, input.palette, input.legacyOriginalHueCycle, options.isChibiModeEnabled ? chibiImages : undefined, options.isChibiModeEnabled ? chibiMotion : undefined, input.reducedMotion ? 0 : input.lyricMood);
       }
     },
     reset: () => {

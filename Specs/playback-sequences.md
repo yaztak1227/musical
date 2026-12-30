@@ -4,7 +4,7 @@
 
 ## Core Objects
 
-- `App.tsx`
+- `useAppController.ts`
   - 再生対象: `currentTrack`
   - 再生状態: `isPlaying`
   - 再生元アルバム: `playbackAlbumId`
@@ -17,7 +17,7 @@
   - 曲長: `duration`
   - 重複終了防止: `hasRequestedEndedRef`
   - 終了通知: `requestEnded`
-  - 終了検知: `ended` event, `timeupdate`, polling timer, mock timer
+  - 終了検知: `ended` event, `timeupdate`, polling timer, mock timer。ギャップレス経路では Web Audio の音声バッファ終了通知をコントローラが受ける。
   - キュー表示: `queueTracks`
   - キューPopover状態: hover表示、tap/click固定表示
 
@@ -25,46 +25,44 @@
 
 - Tauri では曲切り替え後、音声のコーデックを判定してから `audio.src` を設定する。ALAC は Symphonia でデコードした PCM WAV を使い、それ以外は元ファイルを使う。
 - 準備中に別の曲へ切り替わった場合、古い曲の準備結果を `audio.src` へ適用しない。
-- 準備が失敗した場合は再生状態を停止へ戻し、エラーを表示する。
+- 準備や再生に失敗した場合は、設定に従って次の再生候補へ進むか、停止してエラーを表示する。次候補を試すのは連続 5 件の失敗までとし、同一曲の再試行やキュー先頭への折り返しを含めない。
 - 通常形式は元の asset URL を即時設定する。MP4 系コンテナの ALAC 判定だけを非同期で行う。曲切り替えや一時停止では先に古い再生要求をキャンセル扱いにしてから音声要素を停止し、古い `play()` の失敗を新しい曲へ適用しない。現在の再生要求で発生した予期しない失敗はエラーとして表示する。
 
 ## Queue Construction on Startup and Playback Entry
 
-- 起動時またはライブラリスナップショットの再生復元では、復元時に選ばれる現在曲（復元アルバムの先頭曲）をキュー先頭に保持する。`isShuffle === true` の場合は残りの曲だけをシャッフルし、`isShuffle === false` の場合はアルバムの保存順を使う。
+- 起動時には、保存済みのキュー順、現在曲とその出現位置、再生時刻を復元し、一時停止状態で開く。保存済みセッションを使えない場合は、復元アルバムの先頭曲を選ぶ。`isShuffle === true` の場合は残りの曲だけをシャッフルし、`isShuffle === false` の場合はアルバムの保存順を使う。
 - シャッフル有効中にプレイリストの再生を開始した場合は、プレイリスト全体をシャッフルし、シャッフル後の先頭曲から再生する。
 - シャッフル無効中のプレイリスト再生は、プレイリストに保存された順序をそのままキューへ使う。
 - 右パネルの曲行から再生する場合、アルバム表示では表示中アルバム、プレイリスト表示では表示中プレイリストを再生元としてキューを構築する。シャッフル有効時は選択曲を先頭に保ち、同じ再生元に含まれる残りの曲だけをシャッフルする。
 - `PlayerBar` のアートワーク、代替アイコン、再生元ラベル、再生元を開く操作は `PlaybackSource.type` から一貫して決定する。プレイリスト再生中も現在曲の所属アルバムはメタデータ解決に保持するが、プレイヤー表示の再生元には使用しない。
 - プレイリスト由来のキューで任意のキュー曲を直接再生しても `playlistId` と `PlaybackSource.playlist` を維持し、現在曲の所属アルバムだけを更新する。
 
+同じ曲を複数含む場合は、再生対象の行番号をキューと一緒に保持する。例えば A → B → A → C の 3 曲目を選び、シャッフルとリピートを無効にして PC と TV の間で引き継ぐと、次曲は C になる。スマートフォンは 3 曲目だけを現在曲として表示する。キューや選曲結果を保存しても再生位置は維持し、その後のラジオ補充は保存済みのリストに加えない。
+
 ## Expected End-of-Track Flow
 
-1. `audio.currentTime` が `audio.duration` へ到達、または超過する。
-2. `PlayerBar` が終了を検知する。
-3. `PlayerBar` が `requestEnded()` を1回だけ呼ぶ。
-4. `App.handleTrackEnded()` が呼ばれる。
-5. 現在の曲は再生状態から停止状態へ移る。
-6. プレイヤーUIの主ボタンは一時停止ボタンから再生ボタンへ変化する。
-7. `repeatMode === "one"` なら、同一曲の先頭へ戻して再生状態へ戻る。
-8. `repeatMode !== "one"` かつ次曲が存在するなら、次曲の先頭へ移動して再生状態へ戻る。
-9. 最後の曲で `repeatMode === "all"` なら、キューの先頭へ戻って再生状態へ戻る。
-10. 最後の曲で `repeatMode === "all"` かつ `isShuffle === true` なら、先頭へ戻る前に次周のキューをシャッフルする。
-11. 最後の曲で `repeatMode === "off"` なら、停止状態のまま位置を0へ戻す。
+1. 音声要素の `ended` または Web Audio のバッファ終了が通知される。
+2. コントローラがスリープタイマー、リピート、キューの現在位置から次の状態を決める。
+3. `repeatMode === "one"` なら、同一曲の先頭から再生する。
+4. 次曲があれば再生状態を保って進む。デコード済みの次曲は現在のバッファ末尾と同じ時刻にスケジュールする。
+5. 最後の曲で `repeatMode === "all"` なら、キューの先頭へ戻る。シャッフル有効時は次周をシャッフルする。
+6. アルバム終了タイマーが発動した場合か、次の曲がなくリピートなしの場合は、停止して位置を 0 に戻す。
 
 ## End-of-Track State Transition
 
-終端到達時の状態遷移は、次曲がある場合でも一度停止を経由する。
+自動で次曲に進む間は、再生状態を維持する。
 
 | Step | Track | Playback state | Primary button | Queue action |
 | --- | --- | --- | --- | --- |
 | 1 | Current track | Playing | Pause | None |
-| 2 | Current track reaches end | Stopped | Play | Mark current track complete |
-| 3 | Resolve next action | Stopped | Play | Check repeat mode, queue position, shuffle |
+| 2 | Current track reaches end | Playing | Pause | Mark current track complete |
+| 3 | Resolve next action | Playing | Pause | Check sleep timer, repeat mode, queue position, shuffle |
 | 4a | Same track when repeat one | Playing | Pause | Seek same track to 0 |
 | 4b | Next track exists | Playing | Pause | Move to next queued track |
 | 4c | Last track with repeat all | Playing | Pause | Move to first queued track |
 | 4d | Last track with repeat all and shuffle | Playing | Pause | Shuffle next-cycle queue, then move to first shuffled track |
 | 4e | Last track with repeat off | Stopped | Play | Seek to 0 and keep current/end state resolved |
+| 4f | Last track in the current album with album sleep timer | Stopped | Play | Clear the timer and seek to 0 |
 
 ## Event Emission by Layer
 
@@ -75,9 +73,8 @@
 | Browser sequence | Event or state | Meaning | App expectation |
 | --- | --- | --- | --- |
 | 1 | `timeupdate` | 再生位置が更新される | `currentTime` 表示を更新する |
-| 2a | `currentTime >= duration - threshold` | 終端近傍に到達する | `ended` 未発火でも終端として扱える |
-| 2b | `currentTime > duration` | 再生位置が曲長を超過する | `ended` 未発火でも終端として扱える |
-| 2c | `audio.ended === true` | ブラウザが終了状態を持つ | 終端として扱う |
+| 2a | `currentTime > duration` | 再生位置が曲長を超過する | `ended` 未発火でも終端として扱える |
+| 2b | `audio.ended === true` | ブラウザが終了状態を持つ | 終端として扱う |
 | 3 | `ended` | ブラウザが曲の自然終了を通知する | `requestEnded()` を1回だけ呼ぶ |
 | 4 | `pause` | ブラウザが再生停止を通知する場合がある | アプリ側の停止状態と矛盾させない |
 | 5 | `loadedmetadata` | 次曲のメタデータが読み込まれる | 次曲の `duration` を反映する |
@@ -91,10 +88,8 @@
 | --- | --- | --- |
 | 1 | `PlayerBar.requestEndedIfAudioIsComplete()` | `timeupdate`, polling, `audio.ended` のいずれかから終端を検知する |
 | 2 | `PlayerBar.requestEnded()` | 重複終了通知を抑止しつつ `onEnded` を呼ぶ |
-| 3 | `App.handleTrackEnded()` | 曲末尾の業務ルールを開始する |
-| 4 | `setIsPlaying(false)` | 現在曲を停止状態へ移す |
-| 5 | Player primary button becomes Play | UI上も停止状態を表示する |
-| 6 | Resolve repeat/queue/shuffle | 1曲リピート、次曲、全曲リピート、シャッフル次周を判断する |
+| 3 | `useAppController.handleTrackEnded()` | 曲末尾の処理を開始する |
+| 6 | Resolve sleep timer/repeat/queue/shuffle | アルバム末尾での停止、1曲リピート、次曲、全曲リピート、シャッフル次周を判断する |
 | 7a | `seekTo(0)` and `setIsPlaying(true)` | 1曲リピートで同一曲を再開する |
 | 7b | `setCurrentTrack(nextTrack)`, `resetPosition()`, development measure limit check, `setIsPlaying(true)` | 次曲を開始し、開発版では50万件以上の Performance API measure entries を消去する |
 | 7c | Shuffle next-cycle queue, `setCurrentTrack(firstShuffledTrack)`, `setIsPlaying(true)` | シャッフル有効の全曲リピートで次周を開始する |
@@ -108,19 +103,17 @@ stateDiagram-v2
   Idle: No current track
   ReadyPaused: Current track selected\nisPlaying=false\nbutton=Play
   Playing: isPlaying=true\nbutton=Pause
-  EndingStopped: Track reached end\nisPlaying=false\nbutton=Play
-  ResolvingNext: Resolve repeat mode\nqueue position\nshuffle next-cycle
+  ResolvingNext: Resolve sleep timer, repeat mode, queue position, shuffle
 
   Idle --> ReadyPaused: Select track or load persisted track
   ReadyPaused --> Playing: User presses Play
   Playing --> ReadyPaused: User presses Pause
-  Playing --> EndingStopped: Browser ended\nor timeupdate reaches/exceeds duration
-  EndingStopped --> ResolvingNext: End handling starts
+  Playing --> ResolvingNext: HTML audio or Web Audio reaches the end
   ResolvingNext --> Playing: Repeat one restarts same track
   ResolvingNext --> Playing: Next track exists
   ResolvingNext --> Playing: Repeat all wraps to first track
   ResolvingNext --> Playing: Repeat all + shuffle starts first shuffled track
-  ResolvingNext --> ReadyPaused: Last track + repeat off
+  ResolvingNext --> ReadyPaused: Last track + repeat off, or album sleep timer
   ReadyPaused --> Idle: Clear library or no playable track
 ```
 
@@ -176,12 +169,11 @@ stateDiagram-v2
 
 ## Button State Expectations During End-of-Track
 
-曲末尾到達時、状態が一度 `EndingStopped` へ移るため、すべての再生ボタン表示は同じ停止状態を反映する。
+曲末尾で次曲に進む場合は、次の再生元と一時停止ボタンを表示する。停止やタイマー完了時は再生ボタンを表示する。
 
 | End state step | Player transport | Active album card | Active album table row | Track row buttons |
 | --- | --- | --- | --- | --- |
 | Current track playing | Pause | Pause for playback album | Pause for playback album | Play |
-| End detected, before next resolution | Play | Play album | Play album | Play |
 | Next track starts | Pause | Pause for playback album | Pause for playback album | Play |
 | Last track stops with repeat off | Play | Play album | Play album | Play |
 
@@ -229,6 +221,8 @@ sequenceDiagram
 | Tap/click queue count when closed | Queue popover becomes pinned open | Tap/click queue count again |
 | Tap/click queue count when pinned open | Queue popover closes | N/A |
 | Current track changes | Current row in queue popover updates | Popover visibility state is independent |
+| Click a queue track | Play that occurrence | Popover visibility state is independent |
+| Move or remove a queue track | Reorder or remove the selected occurrence | Popover visibility state is independent |
 
 ```mermaid
 stateDiagram-v2
@@ -255,9 +249,7 @@ sequenceDiagram
   Audio->>PlayerBar: ended
   PlayerBar->>PlayerBar: requestEnded()
   PlayerBar->>App: onEnded()
-  App->>App: setIsPlaying(false)
-  App->>UI: button=Play
-  App->>App: resolve repeat/queue/shuffle
+  App->>App: resolve sleep timer/repeat/queue/shuffle
   alt repeat one
     App->>PlayerBar: seekTo(0)
     App->>App: setIsPlaying(true)
@@ -275,11 +267,12 @@ sequenceDiagram
     App->>UI: button=Pause
   else no next track
     App->>PlayerBar: seekTo(0)
+    App->>App: setIsPlaying(false)
     App->>UI: button=Play
   end
 ```
 
-### `timeupdate` Reaches or Exceeds Duration First
+### `timeupdate` Reports Completion First
 
 ```mermaid
 sequenceDiagram
@@ -290,16 +283,12 @@ sequenceDiagram
 
   Audio->>PlayerBar: timeupdate
   PlayerBar->>PlayerBar: read currentTime and duration
-  alt currentTime >= duration - threshold
+  alt audio.ended or currentTime > duration
     PlayerBar->>PlayerBar: requestEnded()
-  else currentTime > duration
-    PlayerBar->>PlayerBar: requestEnded()
+    PlayerBar->>App: onEnded()
+    App->>App: resolve sleep timer/repeat/queue/shuffle
+    App->>UI: next track or paused state
   end
-  PlayerBar->>App: onEnded()
-  App->>App: setIsPlaying(false)
-  App->>UI: button=Play
-  App->>App: resolve repeat/queue/shuffle
-  App->>App: start next resolved playback or remain stopped
 ```
 
 ## Sequence Matrix
@@ -310,7 +299,7 @@ sequenceDiagram
 | A2 | Native `ended` event | off | last | Playback stops and seek returns to 0 | `stops and seeks to zero when the last track ends with repeat off` |
 | A3 | Native `ended` event | all | last | First queue track starts | `wraps to the first track when the last track ends with repeat all` |
 | A4 | Native `ended` event | one | any | Same track restarts from 0 | `restarts the same track when it ends with repeat one` |
-| B1 | `timeupdate` at `currentTime >= duration - 0.2` | off | middle | Next track starts | Existing end seek test partially covers |
+| B1 | `timeupdate` with `audio.ended` | off | middle | Next track starts | Existing end seek test partially covers |
 | B2 | `timeupdate` at `currentTime > duration` | off | middle | Next track starts | `advances to the next track when audio time exceeds duration` |
 | B3 | Repeated `timeupdate` after completion | off | middle | Only one next transition occurs | `keeps advancing after consecutive tracks reach the end` partially covers |
 | C1 | Real-backend polling sees completion | off | middle | Next track starts | Needed with real backend/manual validation |
@@ -330,19 +319,17 @@ sequenceDiagram
 
 ## Current Risk Notes
 
-- `PlayerBar.requestEndedIfAudioIsComplete()` treats both `audio.ended` and `audio.currentTime >= audio.duration - 0.2` as completion. This should also cover `currentTime > duration`.
+- `PlayerBar.requestEndedIfAudioIsComplete()` treats `audio.ended` or `audio.currentTime > audio.duration` as completion.
 - `hasRequestedEndedRef` prevents duplicate ended handling. It is reset by `resetPosition()`, which runs when `currentTrack` changes and is also called by next/previous/album playback paths.
 - The risky interval is the transition between `requestEnded()` and the next `currentTrack` render. If another completion event fires before reset, it must be ignored; after the next track is active, completion must be allowed again.
 - The most suspicious failure mode is a stale `hasRequestedEndedRef` after an end transition, because it would suppress the next track's later completion. The consecutive-end UI test protects this.
 - Another suspicious failure mode is relying only on the native `ended` event. The new overflow-time UI test protects the explicit `currentTime > duration` path.
 - Browser remote-control paths must not early-return before local optimistic updates. This was observed for shuffle and repeat controls, where remote command delivery worked but the operating browser did not update immediately.
 - `applyRemotePlayerState()` must apply both `repeatMode` and `isShuffle`; otherwise one browser can publish the shared state but another browser will not reflect the shuffle button state.
-- The desired product sequence explicitly includes a temporary stopped state at track end. The implementation sets `isPlaying` false first and resolves the next action on a later tick, but a dedicated stable-state assertion can make this easier to observe.
 - Queue popover rows should not use generic `listitem` roles if that collides with selected-album track-list tests or screen-reader navigation for the main track list.
 
 ## Recommended Next Tests
 
-- End-of-track transition exposes the stopped state and Play button before moving to repeat/next-track playback.
 - Real-backend smoke test with a very short local audio file, because browser mocks cannot fully verify native audio event timing.
 - Browser real-backend smoke test for shuffle/repeat local optimistic update without relying on mock mode.
 - Remote command tests for `next`, `previous`, `seek`, `toggle-shuffle`, and `cycle-repeat` through the local backend queue.

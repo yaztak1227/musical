@@ -20,6 +20,7 @@ export type RemotePlayerState = {
   playbackPlaylistId: EntityId | null;
   currentTrackId: EntityId | null;
   queueTrackIds: EntityId[];
+  queueIndex?: number | null;
   isPlaying: boolean;
   isShuffle: boolean;
   repeatMode: string;
@@ -54,6 +55,8 @@ export type RemotePlayerCommandType =
   | "select-album"
   | "select-track"
   | "clear-queue"
+  | "append-queue"
+  | "resume-handoff"
   | "set-volume"
   | "set-queue"
   | "toggle-mute"

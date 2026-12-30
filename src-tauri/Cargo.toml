@@ -1,6 +1,6 @@
 [package]
 name = "musical"
-version = "0.6.15"
+version = "0.7.0"
 description = "Lightweight cross-platform music player and album manager"
 authors = ["circularmoonray"]
 edition = "2021"
@@ -32,6 +32,7 @@ lofty = "0.24.0"
 jwalk = "0.8.1"
 log = "0.4"
 md5 = "0.7"
+regex = "1"
 rustfft = "6.4.1"
 rusqlite = { version = "0.39.0", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
@@ -66,6 +67,27 @@ debug = false
 # Cold semantic reads verify the pinned 470 MB model before loading it.
 # Optimize SHA-256 in dev so that verification completes within MCP client timeouts.
 [profile.dev.package.sha2]
+opt-level = 3
+
+# The desktop starts analyzing full tracks even in development. Keep the
+# hot decoder, FFT and stream checksum loops optimized during tauri dev.
+[profile.dev.package.symphonia-core]
+opt-level = 3
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3
+[profile.dev.package.symphonia-bundle-flac]
+opt-level = 3
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
+[profile.dev.package.symphonia-codec-alac]
+opt-level = 3
+[profile.dev.package.symphonia-codec-pcm]
+opt-level = 3
+[profile.dev.package.symphonia-codec-vorbis]
+opt-level = 3
+[profile.dev.package.rustfft]
+opt-level = 3
+[profile.dev.package."md5:0.7.0"]
 opt-level = 3
 
 [profile.test]

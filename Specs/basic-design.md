@@ -148,7 +148,7 @@ Tauri setup 時に local server を開始し、desktop/browser/Fire TV の接続
 
 - desktop main window の静的 title は product name のみとし、Tauri setup 時に `app.package_info().version` から `Musical v{version}` を生成して設定する。これにより window title 用の version literal を別管理しない。
 - local request は許可する。
-- LAN access が明示的に有効になるまで非ローカル request は拒否する。
+- 非公開時は外部からのアクセスを拒否する。ゲストモードは通常の LAN 公開と排他で、開催中の /party と配信用アセット、招待トークン付きの曲検索・追加に限定する。起動時には非公開に戻す。
 - `/mcp` と `/api/mcp-settings` は LAN access と独立して local-only のままにする。
 - Tauri は `settings.json` の `remoteAccessMode`、`remoteAccessGlobalIp`、`mcpEnabled`、`sidebarCollapsed` を Config として保持する。LAN/public を明示的に有効化すると、HTTPSのipify IPv4 endpointで現在のグローバルIPを取得してモードと一緒に保存する。local server は frontend 起動前に保存IPと現在IPを比較し、一致時だけLAN runtime stateを復元する。public dev tunnelも同じ比較を通過したモードだけをfrontend hydration後に復元する。IP未保存、取得失敗、不一致はOFFとして扱うが、保存済みモードとIPは消去せず、信頼済みネットワークへ戻った次回起動時に再評価する。Web runtime は同じ利用者設定を `musical.remoteAccessMode`、`musical.remoteAccessGlobalIp`、`musical.mcpEnabled`、`musical.sidebarCollapsed` の local storage へ保存し、同じfail-closed比較を行う。
 - MCP enabled 時、Tauri の Rust メインプロセスが `/mcp` の Streamable HTTP `POST` / `DELETE`、session、tool discovery、tool call を直接処理する。Windows を含む配布版は `musical-node` sidecar や別の MCP runtime process を起動しない。
@@ -221,6 +221,14 @@ WebView `/tv` の責務:
 - Track: id, title, artist, duration, track/disc number, file path, lyrics presence, favorite, rating。
 - Playlist: id, name, artwork, ordered track paths, resolved tracks, missing tracks。
 
+スキャン時に曲の初回登録日時と分類用タグを track_catalog に記録する。スマートプレイリストは library_settings に条件を保存し、表示時に現在の曲へ適用する。明示的に自動更新を有効にした場合は Rust の監視スレッドがファイルの追加・削除・更新を検出し、再スキャン後にフロントエンドへ通知する。
+
+埋め込み歌詞がない場合、外部 LRC の本文を tracks.lyrics に取り込む。時刻は同期表示用に元のファイルから読み込む。監視用のファイル情報は library_settings の lrc_versions に保存し、音源解析の指紋と分ける。
+
+通常プレイリストは削除時に専用の画像と一緒に退避し、復元できるようにする。フォルダ移動時は利用者が確定した対応表でプレイリストとお気に入り・評価を更新する。バックアップは復元前に対象と競合を確認し、一括タグ編集は変更前の値を使って取り消せるようにする。
+
+再生履歴はライブラリごとに playback_history と playback_stats に記録する。スマートプレイリストの条件判定には再生回数、最終再生日時、解析済みの BPM とエネルギーも利用する。
+
 ### 4.2 Playback
 
 - `currentTrack`
@@ -233,12 +241,20 @@ WebView `/tv` の責務:
 - `currentTime`
 - `volume`
 
+キューには同一曲が複数回含まれ得るため、現在位置は曲 ID とキュー内のインデックスで区別する。前回のキュー・再生位置・音量はデスクトップのローカルストレージから復元する。選曲機能は既存の再生コントローラに曲 ID の列を渡し、ラジオはセッション内の選曲済み ID を保持する。
+
+ギャップレス再生では、曲 ID から解決した音源のバイト列をサイズ制限つきで Tauri IPC から受け取る。WebView でデコードできた前後の曲は同じ Web Audio クロックで連続する時刻にスケジュールする。先読み済みの HTML 音声要素を通常経路に使い、現在のネイティブ再生時刻か Web Audio の時刻をキュー、位置表示、リモート同期に共有する。[再生設定の詳細](../docs/playback-upgrades.md)
+
 ### 4.3 Audio Analysis
+
+デスクトップ版の[音源解析スケジューラー](../docs/audio-analysis-performance.ja.md)は、ライブラリの読み込みから10秒後に現在曲・キュー・直近の再生傾向を基に未解析曲を処理する。バックグラウンドの並列数は1〜4曲で、バッファ不足時は新規処理を保留する。同じ音源で選曲用と描画用の処理が開始時に揃えば1回のデコードを共有し、選曲用のみなら描画用の FFT は実行しない。
 
 - Analysis packet は track id、frame interval、frames、complete flag を持つ。
 - Frame は time, frequency bands, peak, rms を持つ。
 - Frontend は再生時刻の周辺 frame を補間して描画する。
 - Fire TV は短い analysis window を繰り返し取得する。
+
+音源の検索用にはストリームからテンポ、音色、エネルギー、実効値を集計し、ライブラリ内の sound_profiles.sqlite3 に保存する。描画用のフレームキャッシュとは独立して更新する。歌詞は再生位置を使って LRC の行を決め、任意の歌詞感情演出を描画前の配色に反映する。[音楽を探す](../docs/music-discovery.ja.md)
 
 ### 4.4 TV Display
 
@@ -300,8 +316,7 @@ sequenceDiagram
   Player->>Audio: load/play
   Audio-->>Player: timeupdate / ended
   Player->>UI: onEnded once
-  UI->>UI: stop current track
-  UI->>UI: resolve repeat/shuffle/queue
+  UI->>UI: resolve sleep timer/repeat/shuffle/queue
   UI->>Player: next state
 ```
 
@@ -338,7 +353,7 @@ sequenceDiagram
 
 Canvas surface は base 1枚と dedicated 4枚の計5枚を持つ。Canvas 2D は modeごとの callback、WebGL は `render`/`dispose`/必要時`reset`を持つ adapter として Factory が統一する。WebGL adapter は対象modeの選択時だけ dynamic import し、import/constructor 失敗、またはadapter未準備中は base Canvas 2D へ fallback する。モード変更・unmount後に到着した stale load は破棄し、古いadapterを描画に使わない。新しいmodeを追加する場合は、型/locale key/icon、registry entry、Canvas 2D callbackまたはsurface、WebGLならlazy adapter、必要なCSSと40組回帰fixtureを同じ変更セットへ追加する。storage keyはmode `musical.visualizerMode`（既定`spectrum`）、palette `musical.visualizerPalette`（既定`theme`）、Chibi `musical.visualizerChibiMode` とし、不正値は既定へ戻す。
 
-Player mode の画面 module はアプリ起動直後の effect で非同期に事前ロードし、選曲や入口操作を待たず ready 状態へ反映する。現在曲の歌詞も選曲時に非同期取得し、Player mode を開く操作からデータ取得を分離する。取得済み module の component を直接描画し、`React.lazy` の初回解決による余分な Suspense fallback を挟まない。Player mode の開閉 state は `PlayerExperience` 内へ隔離し、開閉時に library controller とライブラリ全体を同期再描画しない。押下時は軽量な全画面 shell を同期表示し、2回の `requestAnimationFrame` 後に実体を mount することで、重い描画初期化より先に少なくとも1フレームの操作応答を描画する。事前ロード未完了時の shell は閉じる操作と `aria-busy` を維持する。Canvas、音声解析、描画 loop などのビジュアライザ実体は Player mode を開いて component が mount された時に初めて生成する。Player mode 本体には Canvas 2D fallback だけを含め、Three.js/WebGL の4実装は対象モードの選択時に dynamic import する。Chibi、spectrum、orchestra、surf の画像URL群と画像デコードも対象表示が有効になった時まで遅延し、アプリ起動時や通常の Player mode 初回表示で全画像をロードしない。
+Player mode の画面 module はアプリ起動直後の effect で非同期に事前ロードし、選曲や入口操作を待たず ready 状態へ反映する。現在曲の歌詞も選曲時に非同期取得し、Player mode を開く操作からデータ取得を分離する。取得済み module の component を直接描画し、`React.lazy` の初回解決による余分な Suspense fallback を挟まない。Player mode の開閉 state は `PlayerExperience` 内へ隔離し、開閉時に library controller とライブラリ全体を同期再描画しない。押下時は軽量な全画面 shell を同期表示し、通常は2回の `requestAnimationFrame` 後に本体を表示する。WebView が描画を保留した場合は250 ms 後にフレーム待ちを解除する。モジュールを読み込むまでは準備画面を維持し、閉じるとタイマーと描画予約を取り消す。事前ロード未完了時の shell は閉じる操作と `aria-busy` を維持する。Canvas、音声解析、描画 loop などのビジュアライザ実体は Player mode を開いて component が mount された時に初めて生成する。Player mode 本体には Canvas 2D fallback だけを含め、Three.js/WebGL の4実装は対象モードの選択時に dynamic import する。Chibi、spectrum、orchestra、surf の画像URL群と画像デコードも対象表示が有効になった時まで遅延し、アプリ起動時や通常の Player mode 初回表示で全画像をロードしない。
 
 Player mode入口は、共通buttonのリップルとactive時の移動・scaleを使用しない。通常位置の `translateY(-50%)` を押下中も維持し、transitionを持たない色・枠・focus-visibleだけの静的フィードバックとする。
 
@@ -348,13 +363,13 @@ macOS の `cargo run` はworkspaceのCargo runnerを介し、`target/debug/music
 
 overlay の stacking context はブラウザ間で同じ合成結果になるよう、アートワーク背景、装飾背景、Canvas、vignette、操作 UI、closeボタンの順を非負の `z-index` で明示する。Canvasと装飾レイヤーは `pointer-events: none` とし、closeボタンを常にクリック可能な最前面へ置く。Canvas 内部のピクセル検査に加え、overlay 全体の screenshot が再生中に変化することとcloseボタンでoverlayを閉じられることをブラウザ回帰テストで検証し、親背景の背面へ Canvas が隠れる不具合と透明レイヤーが操作を遮る不具合を検出する。
 
-専用 WebGL canvas が利用できる間、基本の Canvas 2D canvas はモード移行時に一度だけ消去し、毎フレームの全面消去を行わない。WebGL の論理サイズは `ResizeObserver` で保持し、DPR が変わらないフレームでは layout 寸法を読み直さない。オーロラ、スターフィールド、ワープホールの全画面 post-processing は深度を使わないため renderer、composer、bloom の中間 target に深度 buffer を持たせない。DNA 螺旋はDPR上限1.0の単一描画パス、ワープホールはオーロラと同じDPR上限1.2の `RenderPass → UnrealBloomPass → OutputPass → highlight/alpha limiter` とする。周波数履歴、方向別エネルギー、palette は再利用 buffer へ書き込み、変更された uniform だけを GPU へ転送する。オーロラは音声解析処理と履歴の取得間隔を維持しながら、GPU の composer 描画だけを最大30 fpsへ制限する。DNA 螺旋とワープホールの GPU 描画は再生中を最大30 fps、低モーション時を最大18 fpsに制限し、idle は overlay 起動時の一回描画とする。live loop から inactive 描画を要求された場合も15 fpsを上限とする。ワープホールは20ブロックを格納する現在/過去各5 RGBA texelをfragmentごとに一度だけ取得し、カーテンから十分離れたfamilyのFBMとstrand評価を省略する。オーロラは選択中の配色側だけの FBM envelope を評価し、スターフィールドは presence または halo が厳密にゼロの星候補を後続計算から除外する。オーロラの Theme/レインボーとスターフィールドは最適化前の最終 RGBA とフレーム進行を維持し、オリジナル/アートワークだけは後述する霧調プロファイルの高輝度抑制を適用する。
+専用 WebGL canvas が利用できる間、基本の Canvas 2D canvas はモード移行時に一度だけ消去し、毎フレームの全面消去を行わない。WebGL の論理サイズは `ResizeObserver` で保持し、DPR が変わらないフレームでは layout 寸法を読み直さない。オーロラ、スターフィールド、ワープホールの全画面 post-processing は深度を使わないため renderer、composer、bloom の中間 target に深度 buffer を持たせない。DNA 螺旋はDPR上限1.2の単一描画パス、ワープホールはオーロラと同じDPR上限1.2の `RenderPass → UnrealBloomPass → OutputPass → highlight/alpha limiter` とする。周波数履歴、方向別エネルギー、palette は再利用 buffer へ書き込み、変更された uniform だけを GPU へ転送する。オーロラは音声解析処理と履歴の取得間隔を維持しながら、GPU の composer 描画だけを最大30 fpsへ制限する。DNA 螺旋とワープホールの GPU 描画は再生中を最大30 fps、低モーション時を最大18 fpsに制限し、idle は overlay 起動時の一回描画とする。live loop から inactive 描画を要求された場合も15 fpsを上限とする。ワープホールは20ブロックを格納する現在/過去各5 RGBA texelをfragmentごとに一度だけ取得し、カーテンから十分離れたfamilyのFBMとstrand評価を省略する。オーロラは選択中の配色側だけの FBM envelope を評価し、スターフィールドは presence または halo が厳密にゼロの星候補を後続計算から除外する。オーロラの Theme/レインボーとスターフィールドは最適化前の最終 RGBA とフレーム進行を維持し、オリジナル/アートワークだけは後述する霧調プロファイルの高輝度抑制を適用する。
 
 ビジュアライザの control dock は、通常幅では10モードを1×10、4配色を1×4で上段へ横並びにし、再生操作を最下段に保つ。モードボタンは24×24の共通 viewBox と線幅を持つ専用 SVG で、波形、スペクトラムバー、放射円、山形、オーロラカーテン、放射状ワープ、二重螺旋、墨の渦、2連メーター、渦状のワープホールをそれぞれ表す。アートワーク配色はジャケットの縮小画像をボタンへ表示せず、画像枠と抽出色3点の SVG で「画像からの色抽出」を表す。幅680px以下ではモードを3列、配色を2×2へ戻す。外周余白、段間、ボタン寸法を抑え、overlay の残りの高さを `visualizer-stage` へ割り当てる。stage 内の歌詞とキューの配置は変更しない。PlayerBarではキューを可変幅オプションから分離し、Player mode入口をグリッド自動配置から外して右端へ固定することで、折り返しやWebKitの内在幅計算で重要操作を切り落とさない。
 
-オーロラは解析 bucket を低域から高域まで5帯域へ要約し、横方向へ連続する色・エネルギーマップとして補間する。GPU シェーダーは5フレームの周波数履歴、FBM ノイズ、蛇行する発光上端、多数の縦フィラメント、半透明の面光、暗部へ溶ける不規則な下端を合成する。色は横方向のオーロラパレットに加え、上端の淡い色から下端の隣接色相へ移る縦グラデーションを持つ。レインボー選択時はライムからグリーン、アクア、ブルー、バイオレット、マゼンタ、ローズへ進む8色を左から右へ補間し、オリジナル選択時の寒色中心パレットと明確に区別する。オリジナルとアートワークは霧調プロファイルを使い、細い白い芯、露出、bloom を抑えながら低輝度の面光、カーテン周辺の拡散光、半透明の霞を残す。Theme は従来の非レインボー描画、レインボーは細線主体の形状、専用露出、専用 bloom を維持する。レインボーの解析履歴は約48 ms間隔で更新し、帯域エネルギーを上端位置、フィラメント長、輝度へ強く反映する。`EffectComposer` の `UnrealBloomPass` は高輝度の芯だけへ薄い bloom を加え、面全体の白飛びを避ける。Canvas 2D fallback でも霧調プロファイルでは加算合成の不透明度と白混合を下げ、面の blur を広げる。帯域の強度はフィラメントの丈、輝度、太さ、揺れへ反映する。DNA 螺旋は一定間隔で解析 bucket を周波数履歴へ取り込み、低音から高音へ分割した1時点のスナップショットを横線1本として扱う。専用 WebGL は8帯域×32履歴、Canvas 2D fallback は24帯域×42履歴を使う。どちらも新しい横線を下側、古い横線を上側へ配置する時間軸を維持し、GPU シェーダーは中央と左右の二重螺旋、その周囲の半透明な霧、帯域強度に反応する水平光条、250〜450個相当の流れる微粒子、40〜80本相当の短い尾、同時に2〜4本読める外向き波面を単一描画パスで合成する。低エネルギー時も最低輝度とコントラストを確保するが、粒子・波面の増幅源は固定ノイズではなく8帯域×32履歴のエネルギーと正の時間差分を使う。Canvas 2D fallback では従来の線描を使う。描画モードと配色モードは独立したボタングループで選択する。配色は旧来の時間変化する HSL 配色を再現するオリジナル、アプリテーマ、アートワークから抽出した代表色、固定レインボーから選択する。通常モードの選択値は `localStorage` へ保存し、`prefers-reduced-motion` が有効な場合は粒子数、回転、移動速度を抑制し、post-processing を使うモードでは bloom 強度も下げる。
+オーロラは解析 bucket を低域から高域まで5帯域へ要約し、横方向へ連続する色・エネルギーマップとして補間する。GPU シェーダーは5フレームの周波数履歴、FBM ノイズ、蛇行する発光上端、多数の縦フィラメント、半透明の面光、暗部へ溶ける不規則な下端を合成する。色は横方向のオーロラパレットに加え、上端の淡い色から下端の隣接色相へ移る縦グラデーションを持つ。レインボー選択時はライムからグリーン、アクア、ブルー、バイオレット、マゼンタ、ローズへ進む8色を左から右へ補間し、オリジナル選択時の寒色中心パレットと明確に区別する。オリジナルとアートワークは霧調プロファイルを使い、細い白い芯、露出、bloom を抑えながら低輝度の面光、カーテン周辺の拡散光、半透明の霞を残す。Theme は従来の非レインボー描画、レインボーは細線主体の形状、専用露出、専用 bloom を維持する。レインボーの解析履歴は約48 ms間隔で更新し、帯域エネルギーを上端位置、フィラメント長、輝度へ強く反映する。`EffectComposer` の `UnrealBloomPass` は高輝度の芯だけへ薄い bloom を加え、面全体の白飛びを避ける。Canvas 2D fallback でも霧調プロファイルでは加算合成の不透明度と白混合を下げ、面の blur を広げる。帯域の強度はフィラメントの丈、輝度、太さ、揺れへ反映する。DNA 螺旋は中央に縦の二重螺旋を1本描く。低音で幅が変わり、高音で粒子が光り、音の立ち上がりで波面が左右へ広がりながら上る。描画モードと配色モードは独立したボタングループで選択する。配色は旧来の時間変化する HSL 配色を再現するオリジナル、アプリテーマ、アートワークから抽出した代表色、固定レインボーから選択する。通常モードの選択値は `localStorage` へ保存し、`prefers-reduced-motion` が有効な場合は粒子数、回転、移動速度を抑制し、post-processing を使うモードでは bloom 強度も下げる。
 
-DNA 螺旋のWebGL背骨は片側6本、横桟は3本の細い発光繊維束とし、単一の太いネオン線へ戻さない。各繊維は安定seedを持つ低周波wanderとfine flutterを合成し、8帯域のenergyと正のriseで揺れ幅と輝度を個別に変える。色はAuroraと同じ8 stopへ再標本化し、横桟の左から右を低域から高域へ対応させることで、RainbowだけでなくOriginal、Theme、Artworkでも選択palette全域を螺旋構造へ反映する。最終段は彩度1.18相当を維持した色相保存型highlight圧縮を行い、RGBを0.88、alphaを0.84以下へ制限して白・灰化を避ける。
+DNA 螺旋の専用WebGLはオーロラの揺らぎと8色の補間を横方向の光の筋に使う。8帯域の履歴32回分を補間し、輪郭と周囲の光を別々に調整する。帯域ごとの音の立ち上がりで輪郭から左右に光が伸び、その強さで伸びる速さ、距離、余韻が変わる。RGBの上限は0.88、アルファの上限は0.84。Canvas 2D も同じ立ち上がり判定を使う。
 
 ワープホールは画面中央よりわずかに左へ小さなほぼ黒い消失孔を置き、`log(radius)` による強い遠近圧縮で、8群以上の螺旋リボンを複数の奥行きから同じ消失点へ収束させる。
 各リボン群は渦の周囲で位相と曲率をずらして識別可能にし、鋭い発光端から片側へ長く減衰する半透明のオーロラベールと柔らかなハローを重ねる。内部はカーテン座標を可変密度のcellへ分け、fragmentごとに最寄り3 cellだけを評価するprocedural filament/hair fieldを主形状とする。各cellの安定hashから低周波wander、中周波drift、細かなflutterを合成し、固定本数の太い線や規則的な点線ではなく、多数の独立した長い連続線として描く。全配色でAuroraと同じ細密フィラメント、幅の異なるfold、低〜中輝度の半透明な面光を親ベールへ重ねる。オリジナルとアートワークは面光を広く残すmist、Themeはstandard、レインボーは非線形な色進行と細線を強めたrainbowプロファイルを使う。白混合は細いcoreに限定し、レインボーでは彩度1.18相当、露出1.65以下、出力alpha 0.84以下の制御でライムからローズまでの発色を残す。
@@ -409,6 +424,10 @@ sequenceDiagram
   WebView->>Server: GET /api/media / lyrics / analysis
   WebView->>WebView: local audio playback
 ```
+
+### 5.7 端末間の再生
+
+デスクトップとテレビの間では曲 ID、キュー、キュー内の項目番号、再生秒数、再生中かどうかを引き継ぎ、受け取りを確認する。LAN 公開中のスマホ向け操作画面は /remote、パーティーの参加画面は /party を使う。パーティーのセッションはホストが開始・終了し、曲追加の重複送信をリクエスト ID で判定する。
 
 ## 6. UI 設計方針
 

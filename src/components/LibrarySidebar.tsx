@@ -14,6 +14,7 @@ export type LibrarySidebarSection = "appearance" | "settings" | "remote";
 export type LibrarySidebarSectionState = Record<LibrarySidebarSection, boolean>;
 
 type LibrarySidebarProps = {
+  tools?: ReactNode;
   displayedLibraryPath: string;
   hasAvailableAppUpdate: boolean;
   hasCheckedForUpdate: boolean;
@@ -42,6 +43,7 @@ type LibrarySidebarProps = {
 };
 
 export function LibrarySidebar({
+  tools,
   displayedLibraryPath,
   hasAvailableAppUpdate,
   hasCheckedForUpdate,
@@ -143,6 +145,7 @@ export function LibrarySidebar({
       </div>
 
       <div className="library-menu-content" data-open={isLibraryMenuOpen}>
+        {tools}
         <SidebarSection
           icon={<Palette />}
           isOpen={sectionOpenState.appearance}
@@ -320,6 +323,7 @@ export function LibrarySidebar({
           onOpenChange={(isOpen) => onSectionOpenChange("remote", isOpen)}
         >
           <RemoteAccessControls
+            isChangingMode={remoteAccess.isChangingMode}
             isLocalDevApiAvailable={remoteAccess.isLocalDevApiAvailable}
             isLocalDevEnabled={remoteAccess.isLocalDevEnabled}
             isPublicDevApiAvailable={remoteAccess.isPublicDevApiAvailable}

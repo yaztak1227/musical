@@ -50,6 +50,14 @@
 
 ### できること
 
+- 通常のプレイリストは削除前に確認し、削除後の復元にも対応する。キューや選曲結果を保存でき、重複項目は TV への引き継ぎとスマホ表示でも区別する。
+- 移動した曲の一括修復、復元前のプレビュー、一括タグ変更の取り消しに対応する。再生履歴の記録を停止・消去でき、履歴や音の特徴をスマートプレイリストの条件にできる。
+- 埋め込み歌詞がない場合はスキャン時に LRC 本文を検索対象にする。TV の歌詞 API は時刻付き LRC を優先する。
+- [ライブラリ管理](../docs/library-upgrades.md)でスマートプレイリスト、重複やタグの確認、一括編集、再リンク、M3U/M3U8 入出力、設定とライブラリ情報のバックアップ、自動更新を扱う。
+- [音源解析](../docs/audio-analysis-performance.ja.md)はライブラリ読み込みの10秒後に再生キューと最近聴いたアルバムを優先して開始する。中断状態はライブラリごとに保持する。
+- [音楽を探す](../docs/music-discovery.ja.md)で気分や音の特徴から選曲し、現在の曲からラジオを開始できる。
+- [再生設定](../docs/playback-upgrades.md)でキュー編集、再開位置の復元、ギャップレス再生、音量の正規化、エラー時のスキップ、スリープタイマー、最前面のミニプレーヤーを利用できる。
+
 ライブラリ:
 
 - Tauri のネイティブフォルダピッカーでローカル音楽フォルダを選択する。
@@ -79,7 +87,7 @@
 - シャッフルがオフならプレイリストを保存順に、オンならシャッフルした順に再生する。
 - 再生/一時停止、前へ、次へ、シーク、ミュート、音量、シャッフル、リピートを操作する。
 - 再生位置が 3 秒を超えている状態で前へを押すと、現在曲の先頭へ戻る。
-- 曲終了後はリピート/シャッフル規則に従って続行する。
+- 曲終了時はスリープタイマー、リピート、シャッフル、キューの順序に従って次の状態を決める。
 - プレイヤーからキューポップオーバーを表示する。
 - Player mode を開き、アートワーク、ビジュアライザ、歌詞パネル、キュー操作、再生操作を表示する。
 - 利用可能な場合はブラウザ Media Session API で再生メタデータと play/pause/stop アクションを同期する。
@@ -138,8 +146,8 @@
   - `localStorage` の `musical.visualizerChibiMode` に保存する。
   - ダブルクリック/ダブルタップで非表示の Chibi orchestra scene を切り替え、通常ビジュアライザモードとしては保存しない。
 - ビジュアライザモードボタングループ:
-  - `Wave`, `Spectrum`, `Circle`, `Peaks`, `Aurora`, `Starfield`, `DNA Helix`, `Flowing ink`, `VU meters` を選択する。DNA 螺旋の横線は低音から高音までの1時点の周波数分布で、新しい履歴を下側へ追加する。
-  - `DNA Helix` の専用WebGLは背骨を6本、横桟を3本の細い発光繊維束として描き、8帯域のenergy/riseで繊維ごとの揺れと輝度を変える。Auroraと同じ8 stop paletteを低域から高域へ使い、色相を保ったhighlight圧縮とRGB 0.88・alpha 0.84上限で白飛びを抑える。
+  - `Wave`, `Spectrum`, `Circle`, `Peaks`, `Aurora`, `Starfield`, `DNA Helix`, `Flowing ink`, `VU meters` を選択する。DNA 螺旋は中央に縦の二重螺旋を1本描く。低音で幅が変わり、高音で粒子が光り、音の立ち上がりで波面が左右へ広がりながら上る。
+  - `DNA Helix` の専用WebGLはオーロラの揺らぎと8色の補間を横方向の光の筋に使う。8帯域の履歴32回分を補間し、輪郭と周囲の光を別々に調整する。RGBの上限は0.88、アルファの上限は0.84。Canvas 2Dでも中央の螺旋と音に反応する光の筋を描く。
   - `Peaks` は周波数の稜線を画面下端へ閉じる面として描く。`Aurora` は専用の Three.js/WebGL2 シェーダーで低域から高域までの5帯域を連続した色・エネルギーマップへ補間し、蛇行する発光上端、半透明の面光、細い光条、縦横のカラーグラデーション、控えめな bloom を重ねる。WebGL 初期化に失敗した場合は Canvas 2D へ fallback する。
   - `Starfield` は専用の Three.js/WebGL2 シェーダーで消失点から奥行きの異なる5層を放射し、長い光跡、中心付近の星間ダスト、色付きハロー、控えめな中心フレア、拡大する衝撃波リングを重ねる。周波数 bucket は `1,33,65,2,34,66…` 型で32方向へ散らし、隣接データが画面の一方向へ固まらないようにする。平滑化した方向別エネルギーは光跡の出現数、長さ、太さ、輝度を制御し、周波数の正の変化は光跡密度、中心光、衝撃波、bloom を一時的に強める。低域は加速度、中域は霞、高域は微細星と瞬きにも反映する。WebGL 初期化に失敗した場合は Canvas 2D へ fallback する。
   - 保存済みモードがない場合は `Spectrum` がデフォルトである。
@@ -159,6 +167,7 @@
   - 現在曲は current として表示される。
   - 現在行の再生ボタンは再生/一時停止を切り替え、別の行の再生ボタンはそのキュー曲へ切り替える。
 - Player mode の歌詞パネル:
+  - 同名の LRC ファイルや埋め込みの時刻付き歌詞から現在行を強調する。歌詞の感情に合わせた配色やポーズの調整は任意で有効にできる。
   - 現在曲の読み込み済み歌詞が空でない場合のみ表示される。
   - Player mode を開いたとき、および Player mode を開いたまま現在曲が変わったときに歌詞を読み込む。
 
@@ -299,7 +308,7 @@
 - block/曲感情分析はTauri `track_lyrics_analysis`、`GET` / `POST /api/track_lyrics_analysis`、read-only MCP `get_track_lyrics_analysis { trackId }`で取得できる。track不在、歌詞なし、index不在、辞書利用不能でもpanicしない。
 - stream client 向けに media file を HTTP byte-range 対応で提供する。
 - `/api/media` は正規化後に設定済みライブラリ配下となる音声・画像ファイルだけを配信する。
-- LAN access が明示的に有効化されるまでは、非ローカル HTTP access を拒否する。
+- 外部アクセスは非公開を初期値とし、ゲストモードでは開催中のパーティーの画面、招待者の曲検索・追加だけを許可する。
 - local/LAN API の routing 前に、信頼されていない cross-site Origin からの browser request を拒否する。
 - local server は 1 MiB を超える request body を buffer へ読み込む前に拒否する。
 
@@ -319,7 +328,7 @@ TV/Fire TV 対応:
 - 実スキャン、ファイル再生、タグ書き込み、アートワーク書き込み、アップデート確認、フォルダピッカー、プレイリスト永続化には Tauri が必要。
 - アートワーク候補検索、候補画像 download、アルバム全体へのアートワーク保存は Tauri main window 専用で、local HTTP server には公開しない。
 - Remote HTTP state、queued player commands、display devices、TV player events は現在の app process 内 in-memory。
-- LAN access が有効になるまで、非ローカル HTTP client は `403 remote access is private` を受け取る。
+- 非公開時に非ローカル HTTP client は `403 remote access is private` を受け取る。
 - LAN access には検出可能な LAN IPv4 address が必要。
 - MCP settings と `/mcp` は local-only。
 - Public tunnel support は development-only で、dev server が `/api/public-dev-tunnel` を公開していることに依存する。
@@ -374,6 +383,8 @@ Mock browser のコントロールとビジュアライザ:
 
 ### Browser Backend Mode
 
+LAN 公開時はスマートフォン向けの `/remote` でデスクトップの再生を操作できる。`/party` からは招待された参加者が曲を検索し、デスクトップのキューに追加できる。[端末連携の手順](../docs/device-upgrades.md)
+
 先に desktop local server を起動し、通常はローカルの `http://127.0.0.1:1422/`、または LAN access 有効後の LAN URL から、desktop server が配信する app を開く。
 
 開発buildのlocal serverはworkspace上の現在の `dist` をno-cacheで配信し、見つからない場合だけCargo compile時に埋め込まれたbundleへfallbackする。release buildは従来どおり埋め込みbundleを配信する。この切替はfrontend assetだけに適用し、`/api/track_analysis_bytes` を含むAPI経路とremote playback同期は共通のまま維持する。
@@ -408,6 +419,9 @@ Browser backend のボタンとタイミング:
 ## Fire TV 版
 
 ### できること
+
+- PC と双方向に再生位置とキューを引き継ぐ。受信側が再生状態を確認してから送信側が一時停止する。
+- プレイリストや気分別のミックスを再生し、お気に入りを変更できる。時刻付きの歌詞では現在行を強調する。
 
 Native shell:
 
@@ -480,11 +494,11 @@ Fire TV Player tab のボタンとパネル:
 - Rewind button は 15 秒戻る。
 - Center play/pause button は WebView audio element を再生または一時停止する。
 - Forward button は 15 秒進む。
-- Previous adjacent-track button は selected collection 内の前曲を再生し、端では wrap around する。
-- Next adjacent-track button は selected collection 内の次曲を再生し、端では wrap around する。
+- Previous adjacent-track button は 再生中のキュー内の前曲を再生し、端では wrap around する。
+- Next adjacent-track button は 再生中のキュー内の次曲を再生し、端では wrap around する。
 - Queue side-panel tab は最大 3 行の visible queue row を表示する。
 - Lyrics side-panel tab は current track に lyric line がない場合 disabled。
-- queue row 選択時、matching track が selected collection 内に存在すれば再生する。存在しなければ `queue_select` TV client event を送る。
+- queue row 選択時、再生中のキューに該当する行があればその位置から再生する。存在しなければ `queue_select` TV client event を送る。
 - memory strip は diagnostics が利用可能な場合に native Android process memory を表示する。
 
 Fire TV Albums tab のボタン:
@@ -551,7 +565,7 @@ Fire TV audio と analysis timing:
 - Fire TV は WebView 内で audio を再生する。screen mirroring ではない。
 - Fire TV は WebView 内で再生している間 local play/pause/seek を owner として扱うが、desktop は library metadata と media stream URLs の source であり続ける。
 - 現在の `/tv` direct-library flow は HTTP poll を使う。WebSocket support は initial session snapshots に存在するが、TV state の唯一の source ではない。
-- Fire TV は tag、artwork、rating、favorite、playlist、library scan settings を編集しない。
+- Fire TV からお気に入りを変更できる。tag、artwork、rating、playlist、library scan settings は編集しない。
 - Fire TV は folder scan も desktop library 永続化も行わない。
 - Fire TV locale choices は現在 English と Japanese のみ。
 - Fire TV Settings strings は native Android resources であり、React locale XML files の一部ではない。
@@ -595,7 +609,7 @@ architecture、navigation、layout、playback、platform integration を変更�
 
 - `/api/app_status` が ready marker を返す。
 - `/api/local-dev-access` の write は local-only で、有効時に LAN URL details を返す。
-- LAN access disabled 中は non-local requests が rejected される。
+- 非公開時に外部からアクセスできず、ゲストモードでは通常のリモコン、ライブラリ、メディアを取得できない。
 - `/api/library_snapshot` が current snapshot を返し、`libraryId` を尊重する。
 - `/api/tv/libraries` が current library summary、または library 未スキャン時は empty list を返す。
 - `/api/media` が `Accept-Ranges` 付きで files を提供し、有効な Range request を処理する。

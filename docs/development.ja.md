@@ -58,7 +58,9 @@ MCP の配布とランタイム:
 - MCP Streamable HTTP server は Tauri の Rust メインプロセス内で動作します。release package は `musical-node` external binary を含めず起動もしません。build 時は TypeScript catalog から Rust に埋め込む tool manifest だけを生成します。
 - 開発ビルドでは `sha2` 依存を最適化し、semantic search model の初回整合性確認が MCP client の待機時間内に終わるようにします。model の読み込み前後の検証は維持します。
 - runtime sidecar path の解決は行いません。MCP URL、設定、51 tools は変更しません。
-- 通常の release build も起動できるよう、Tauri の基底設定には非 null の updater plugin 設定を常に含めます。Windows の release workflow は署名付き updater の endpoint と公開鍵を上書きします。
+- タグを送る前に既定ブランチで **Build app** を手動実行します。OS ごとにテスト、ビルド、配布物の検査を行います。フロントエンドのビルドは Tauri から1回だけ実行します。Mac はアプリに署名してから圧縮し、Mac と Linux は完成した配布物に更新用の署名を付けます。Windows では Tauri が作成した署名を使います。
+- タグと同じコミット、同じワークフロー、既定ブランチで成功した各 OS の手動ジョブから、有効期限内の成果物を再利用します。該当する成果物がなければその OS だけビルドします。ダウンロード後に SHA-256 が一致しない場合は公開を停止します。各 OS はほかの OS の完了を待ちません。
+- インストーラーを公開してから OS 別の更新情報を差し替えます。Apple シリコン搭載 Mac は `latest-macos.json`、Windows x64 は `latest-windows.json`（EXE・MSI）、Linux x64 は `latest-linux.json`（AppImage・DEB・RPM）を使います。旧 Windows 版向けの `latest.json` も維持します。ほかの OS の更新情報が届くまでは前回の配信先を引き継ぎます。開発用の基底設定に更新先はありません。`TAURI_UPDATER_ENDPOINT` で上書きできるのは Windows のみです。
 - CI では `musical-node` を準備・起動せずに MCP catalog と Rust protocol のテストを実行し、実 bundle に frontend と NOTICE files があり legacy Node sidecar 資産がないことを検査します。さらに release app smoke test でビルド済み実行ファイルを起動し、MCP 初期化、tool 一覧、Rust tool 呼び出しまで確認します。開発専用の JavaScript MCP server は `npm run test:mcp:dev-server` で別途テストします。
 - release の検証は bundle 作成後の各プラットフォーム向け package を対象にします。Tauri は NOTICE resources を単体の staging 実行ファイルの横には配置しないため、staging directory は release artifact の検証対象にしません。
 

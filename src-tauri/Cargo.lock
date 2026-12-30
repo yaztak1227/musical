@@ -2900,7 +2900,7 @@ dependencies = [
 
 [[package]]
 name = "musical"
-version = "0.6.15"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
@@ -2914,6 +2914,7 @@ dependencies = [
  "lofty",
  "log",
  "md5 0.7.0",
+ "regex",
  "reqwest 0.12.28",
  "rusqlite",
  "rustfft",

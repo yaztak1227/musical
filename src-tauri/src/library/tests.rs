@@ -325,7 +325,7 @@ fn merges_album_tag_update_into_existing_album_key() {
             group_key: "source album".to_owned(),
             artist: "Source Artist".to_owned(),
         },
-        &["/music/moved.mp3".to_owned()],
+        &[("/music/moved.mp3".to_owned(), false)],
         "Target Album",
         "Target Artist",
         "Target Artist",
@@ -360,7 +360,7 @@ fn merges_album_tag_update_into_existing_album_key() {
     assert_eq!(updated_album_id, "target album");
 }
 
-fn unique_temp_dir() -> PathBuf {
+pub(super) fn unique_temp_dir() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock after unix epoch")

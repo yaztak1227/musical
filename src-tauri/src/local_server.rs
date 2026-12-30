@@ -6,7 +6,8 @@ use crate::{
     app_settings, audio_analysis,
     library::{
         self, AddTrackToPlaylistRequest, AddTracksToPlaylistRequest, AlbumTagUpdateRequest,
-        CreatePlaylistFromAlbumRequest, CreatePlaylistRequest, DeletePlaylistRequest,
+        CreatePlaylistFromAlbumRequest, CreatePlaylistRequest, CreatePlaylistWithTracksRequest,
+        DeletePlaylistRequest, RestoreDeletedPlaylistRequest,
         LoadPlaylistRequest, PlaylistArtworkUpdateRequest, RemovePlaylistTrackRequest,
         RenamePlaylistRequest, ReorderPlaylistTrackRequest, TrackArtworkUpdateRequest,
         TrackTagUpdateRequest, TrackUserStateUpdateRequest,
@@ -36,6 +37,8 @@ use std::{
 use tauri::AppHandle;
 #[cfg(not(debug_assertions))]
 use tauri::Manager;
+
+mod device_playback;
 
 static FRONTEND_DIST: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../dist");
 
@@ -86,6 +89,8 @@ struct TrackUserStateRequestBody {
 #[derive(Debug, Deserialize)]
 struct LocalDevAccessBody {
     enabled: bool,
+    #[serde(default, rename = "guestOnly")]
+    guest_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +135,7 @@ struct GlobalIpResponse {
 struct LocalDevAccessInfo {
     available: bool,
     enabled: bool,
+    guest_only: bool,
     host: Option<String>,
     port: u16,
     url: Option<String>,
@@ -241,6 +247,8 @@ struct RemotePlayerState {
     playback_playlist_id: Option<String>,
     current_track_id: Option<String>,
     queue_track_ids: Vec<String>,
+    #[serde(default)]
+    queue_index: Option<usize>,
     is_playing: bool,
     is_shuffle: bool,
     repeat_mode: String,
@@ -363,14 +371,16 @@ struct RemotePlayerCommandsResponse {
 struct RemoteServerState {
     current_global_ip: Option<String>,
     local_access_enabled: bool,
+    guest_only: bool,
     mcp_enabled: bool,
     mcp_bridge_token: String,
     mcp_sessions: Arc<mcp_server::SessionStore>,
     next_command_id: u64,
     player_state: Option<RemotePlayerState>,
     player_state_captured_at_ms: Option<f64>,
+    device_playback: device_playback::DevicePlaybackState,
     commands: VecDeque<QueuedRemotePlayerCommand>,
-    active_track_analysis_loads: HashSet<String>,
+    active_track_analysis_loads: HashSet<(String, String)>,
     active_track_analysis_prefetches: HashSet<String>,
     display_devices: HashMap<String, DisplayDevice>,
     last_tv_player_event: Option<TvPlayerEventBody>,
@@ -390,7 +400,14 @@ fn apply_remote_command_to_player_state(
         }
         "pause" => {
             if let Some(state) = player_state.as_mut() {
-                state.is_playing = false;
+                let expected = command
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.get("trackId"))
+                    .and_then(Value::as_str);
+                if expected.is_none() || expected == state.current_track_id.as_deref() {
+                    state.is_playing = false;
+                }
             }
             return;
         }
@@ -408,7 +425,12 @@ fn apply_remote_command_to_player_state(
     if player_state.is_none()
         && matches!(
             command.command_type.as_str(),
-            "clear-queue" | "play-album" | "play-track" | "select-album" | "set-queue"
+            "append-queue"
+                | "clear-queue"
+                | "play-album"
+                | "play-track"
+                | "select-album"
+                | "set-queue"
         )
     {
         *player_state = Some(empty_remote_player_state());
@@ -437,9 +459,12 @@ fn apply_remote_command_to_player_state(
                     .filter_map(Value::as_str)
                     .map(str::to_owned)
                     .collect();
+                state.queue_index = state.current_track_id.as_ref()
+                    .and_then(|id| state.queue_track_ids.iter().position(|entry| entry == id));
             }
         }
         "set-queue" => {
+            let previous_track_id = state.current_track_id.clone();
             if let Some(queue_track_ids) = payload.get("queueTrackIds").and_then(Value::as_array) {
                 state.queue_track_ids = queue_track_ids
                     .iter()
@@ -452,6 +477,8 @@ fn apply_remote_command_to_player_state(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .or_else(|| state.queue_track_ids.first().cloned());
+            state.queue_index = state.current_track_id.as_ref()
+                .and_then(|id| state.queue_track_ids.iter().position(|entry| entry == id));
             state.playback_album_id = None;
             state.playback_playlist_id = None;
             state.is_playing = payload
@@ -459,10 +486,43 @@ fn apply_remote_command_to_player_state(
                 .or_else(|| payload.get("play"))
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| state.current_track_id.is_some());
-            state.current_time = 0.0;
+            if state.current_track_id != previous_track_id
+                || payload.get("preservePosition").and_then(Value::as_bool) != Some(true)
+            {
+                state.current_time = 0.0;
+            }
+        }
+        "append-queue" => {
+            let Some(additions) = payload.get("queueTrackIds").and_then(Value::as_array) else {
+                return;
+            };
+            let index = if payload.get("placement").and_then(Value::as_str) == Some("next") {
+                state.current_track_id.as_ref().and_then(|current| {
+                    state
+                        .queue_track_ids
+                        .iter()
+                        .position(|id| id == current)
+                        .map(|index| index + 1)
+                })
+            } else {
+                None
+            }
+            .unwrap_or(state.queue_track_ids.len());
+            state.queue_track_ids.splice(
+                index..index,
+                additions
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+            if state.current_track_id.is_none() {
+                state.current_track_id = state.queue_track_ids.first().cloned();
+                state.queue_index = state.current_track_id.as_ref().map(|_| 0);
+            }
         }
         "clear-queue" => {
             state.queue_track_ids.clear();
+            state.queue_index = None;
             state.current_track_id = None;
             state.playback_album_id = None;
             state.playback_playlist_id = None;
@@ -486,6 +546,7 @@ fn apply_remote_command_to_player_state(
                     .collect();
             }
             state.current_track_id = state.queue_track_ids.first().cloned();
+            state.queue_index = state.current_track_id.as_ref().map(|_| 0);
             state.is_playing = state.current_track_id.is_some();
             state.current_time = 0.0;
         }
@@ -513,6 +574,11 @@ fn apply_remote_command_to_player_state(
                     state.queue_track_ids.insert(0, track_id.to_owned());
                 }
             }
+            state.queue_index = payload.get("queueIndex").and_then(Value::as_u64)
+                .and_then(|index| usize::try_from(index).ok())
+                .filter(|index| state.queue_track_ids.get(*index) == state.current_track_id.as_ref())
+                .or_else(|| state.current_track_id.as_ref()
+                    .and_then(|id| state.queue_track_ids.iter().position(|entry| entry == id)));
             state.is_playing = state.current_track_id.is_some();
             state.current_time = 0.0;
         }
@@ -532,6 +598,7 @@ fn empty_remote_player_state() -> RemotePlayerState {
         playback_playlist_id: None,
         current_track_id: None,
         queue_track_ids: Vec::new(),
+        queue_index: None,
         is_playing: false,
         is_shuffle: false,
         repeat_mode: "off".to_owned(),
@@ -735,13 +802,19 @@ fn route_request(
         return empty_response(204);
     }
 
-    if !request.is_local && !is_local_access_enabled(&remote_state) {
+    if !request.is_local && !remote_state.lock().is_ok_and(|state| {
+        state.local_access_enabled
+            || (state.guest_only && state.device_playback.allows_guest(&request))
+    }) {
         return text_response(403, "remote access is private");
     }
 
     if let Some(response) = route_mcp_request(&request, &remote_state, |request| {
         handle_mcp_request(request, &app, &remote_state)
     }) {
+        return response;
+    }
+    if let Some(response) = device_playback::route(&request, &app, &remote_state) {
         return response;
     }
 
@@ -808,12 +881,19 @@ fn route_request(
 
             let request_body = parse_json::<LocalDevAccessBody>(&request.body);
             let result = request_body.and_then(|body| {
-                if body.enabled && lan_ipv4_address().is_none() {
+                if body.enabled && body.guest_only {
+                    return Err("Select either full LAN access or guest access".to_owned());
+                }
+                if (body.enabled || body.guest_only) && lan_ipv4_address().is_none() {
                     return Err("No LAN address is available".to_owned());
                 }
 
                 let mut state = remote_state.lock().map_err(|error| error.to_string())?;
+                if !body.enabled || state.guest_only {
+                    state.device_playback.clear_lan_sessions();
+                }
                 state.local_access_enabled = body.enabled;
+                state.guest_only = body.guest_only;
                 drop(state);
                 local_access_info(&remote_state)
             });
@@ -868,13 +948,13 @@ fn route_request(
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| "library.error.trackNotFound\t".to_owned());
             result_response(
-                track_id.and_then(|track_id| library::load_track_lyrics(&app, &track_id)),
+                track_id.and_then(|track_id| library::load_display_lyrics(&app, &track_id)),
             )
         }
         ("POST", "/api/track_lyrics") => {
             let request_body = parse_json::<TrackLyricsRequest>(&request.body);
             result_response(
-                request_body.and_then(|body| library::load_track_lyrics(&app, &body.track_id)),
+                request_body.and_then(|body| library::load_display_lyrics(&app, &body.track_id)),
             )
         }
         ("GET", "/api/track_lyrics_analysis") | ("POST", "/api/track_lyrics_analysis") => {
@@ -911,6 +991,17 @@ fn route_request(
         ("POST", "/api/delete_playlist") => {
             let request_body = parse_json::<DeletePlaylistRequest>(&request.body);
             result_response(request_body.and_then(|body| library::delete_playlist(&app, body)))
+        }
+        ("GET", "/api/list_deleted_playlists") => {
+            result_response(library::list_deleted_playlists(&app))
+        }
+        ("POST", "/api/restore_deleted_playlist") => {
+            let request_body = parse_json::<RestoreDeletedPlaylistRequest>(&request.body);
+            result_response(request_body.and_then(|body| library::restore_deleted_playlist(&app, body)))
+        }
+        ("POST", "/api/create_playlist_with_tracks") => {
+            let request_body = parse_json::<CreatePlaylistWithTracksRequest>(&request.body);
+            result_response(request_body.and_then(|body| library::create_playlist_with_tracks(&app, body)))
         }
         ("POST", "/api/remove_playlist_track") => {
             let request_body = parse_json::<RemovePlaylistTrackRequest>(&request.body);
@@ -989,6 +1080,9 @@ fn route_request(
             }
         }
         ("POST", "/api/player_state") => {
+            if !request.is_local {
+                return text_response(403, "only the desktop publishes player state");
+            }
             let request_body = parse_json::<RemotePlayerStateBody>(&request.body);
             let result = request_body.and_then(|body| {
                 let mut state = remote_state.lock().map_err(|error| error.to_string())?;
@@ -1000,6 +1094,7 @@ fn route_request(
                     .get("x-musical-state-captured-at-ms")
                     .and_then(|value| value.parse::<f64>().ok())
                     .or_else(|| Some(current_unix_time_ms()));
+                state.device_playback.publish_desktop_state(&body.state);
                 state.player_state = Some(body.state);
                 Ok(true)
             });
@@ -1016,19 +1111,10 @@ fn route_request(
         ("POST", "/api/player_command") => {
             let request_body = parse_json::<RemotePlayerCommand>(&request.body);
             let result = request_body.and_then(|command| {
-                let mut state = remote_state.lock().map_err(|error| error.to_string())?;
-                apply_remote_command_to_player_state(&mut state.player_state, &command);
-                state.next_command_id += 1;
-                let queued_command = QueuedRemotePlayerCommand {
-                    id: state.next_command_id,
-                    command_type: command.command_type,
-                    payload: command.payload,
-                };
-                state.commands.push_back(queued_command.clone());
-                while state.commands.len() > MAX_REMOTE_COMMANDS {
-                    state.commands.pop_front();
+                if command.command_type == "resume-handoff" {
+                    return Err("use the TV playback handoff endpoint".to_owned());
                 }
-                Ok(queued_command)
+                enqueue_remote_command(&remote_state, &command.command_type, command.payload)
             });
             result_response(result)
         }
@@ -1119,7 +1205,11 @@ where
 }
 
 fn accepts_mcp_inspector(request: &Request) -> bool {
-    let accept = request.headers.get("accept").map(String::as_str).unwrap_or("*/*");
+    let accept = request
+        .headers
+        .get("accept")
+        .map(String::as_str)
+        .unwrap_or("*/*");
     !accept.contains("text/event-stream")
         && (accept.contains("text/html") || accept.contains("*/*"))
 }
@@ -1393,9 +1483,12 @@ fn mcp_method_not_allowed_response() -> Vec<u8> {
 }
 
 fn local_access_info(remote_state: &SharedRemoteServerState) -> Result<LocalDevAccessInfo, String> {
-    let enabled = is_local_access_enabled(remote_state);
+    let (enabled, guest_only) = {
+        let state = remote_state.lock().map_err(|error| error.to_string())?;
+        (state.local_access_enabled, state.guest_only)
+    };
     let host = lan_ipv4_address();
-    let url = enabled
+    let url = (enabled || guest_only)
         .then(|| {
             host.as_ref()
                 .map(|host| format!("http://{host}:{LOCAL_SERVER_PORT}/"))
@@ -1403,8 +1496,9 @@ fn local_access_info(remote_state: &SharedRemoteServerState) -> Result<LocalDevA
         .flatten();
 
     Ok(LocalDevAccessInfo {
-        available: enabled && host.is_some(),
+        available: (enabled || guest_only) && host.is_some(),
         enabled,
+        guest_only,
         host,
         port: LOCAL_SERVER_PORT,
         url,
@@ -1542,11 +1636,23 @@ fn enqueue_remote_command(
     command_type: &str,
     payload: Option<Value>,
 ) -> Result<QueuedRemotePlayerCommand, String> {
+    let mut state = remote_state.lock().map_err(|error| error.to_string())?;
+    Ok(enqueue_remote_command_locked(
+        &mut state,
+        command_type,
+        payload,
+    ))
+}
+
+fn enqueue_remote_command_locked(
+    state: &mut RemoteServerState,
+    command_type: &str,
+    payload: Option<Value>,
+) -> QueuedRemotePlayerCommand {
     let command = RemotePlayerCommand {
         command_type: command_type.to_owned(),
         payload,
     };
-    let mut state = remote_state.lock().map_err(|error| error.to_string())?;
     apply_remote_command_to_player_state(&mut state.player_state, &command);
     state.next_command_id += 1;
     let queued_command = QueuedRemotePlayerCommand {
@@ -1558,7 +1664,7 @@ fn enqueue_remote_command(
     while state.commands.len() > MAX_REMOTE_COMMANDS {
         state.commands.pop_front();
     }
-    Ok(queued_command)
+    queued_command
 }
 
 fn mcp_command_ack(command: &QueuedRemotePlayerCommand) -> McpCommandAck {
@@ -2229,15 +2335,7 @@ fn update_favorite(
     is_favorite: bool,
 ) -> Result<Value, String> {
     let track_id = required_string(arguments, "trackId")?;
-    let snapshot = library::load_snapshot(app)?;
-    let (_album, track) = find_track_in_snapshot(&snapshot, &track_id)
-        .ok_or_else(|| format!("track not found: {track_id}"))?;
-    let request = TrackUserStateUpdateRequest {
-        track_id,
-        is_favorite,
-        rating: track.rating,
-    };
-    let result = library::update_track_user_state(app, request)?;
+    let result = library::device_playback::update_track_favorite(app, track_id, is_favorite)?;
     enqueue_refresh_command(remote_state)?;
     Ok(json!({ "update": result }))
 }
@@ -2504,7 +2602,9 @@ fn get_track_analysis(
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| "missing trackId".to_owned())?;
     let file_path = library::load_track_file_path(app, &track_id)?;
-    let loaded_analysis = get_or_analyze_track_once(app, remote_state, &track_id, &file_path)?;
+    let loaded_analysis = get_or_analyze_track_once(
+        app, remote_state, &track_id, &file_path, audio_analysis::get_or_analyze_track_with_consumer,
+    )?;
     prefetch_next_track_analysis(app.clone(), remote_state.clone(), track_id.clone());
 
     Ok(RemoteAudioAnalysisSegment {
@@ -2520,27 +2620,28 @@ fn get_track_analysis_bytes(
     request: &Request,
     remote_state: &SharedRemoteServerState,
 ) -> Result<audio_analysis::TrackAnalysisBytes, String> {
-    let segment = get_track_analysis(app, request, remote_state)?;
-    Ok(audio_analysis::TrackAnalysisBytes::from_frames(
-        &segment.track_id,
-        segment.frame_interval_ms,
-        segment.is_complete,
-        &segment.frames,
-    ))
+    let track_id = query_param(&request.query, "trackId")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "missing trackId".to_owned())?;
+    let file_path = library::load_track_file_path(app, &track_id)?;
+    let bytes = get_or_analyze_track_once(
+        app, remote_state, &track_id, &file_path, audio_analysis::get_or_analyze_track_bytes_with_consumer,
+    )?;
+    prefetch_next_track_analysis(app.clone(), remote_state.clone(), track_id);
+    Ok(bytes)
 }
 
-fn get_or_analyze_track_once(
+fn get_or_analyze_track_once<T>(
     app: &AppHandle,
     remote_state: &SharedRemoteServerState,
     track_id: &str,
     file_path: &str,
-) -> Result<audio_analysis::TrackAnalysisLoad, String> {
+    analyze: impl FnOnce(&AppHandle, &str, &str, &mut dyn FnMut(u32, &[f32])) -> Result<T, String>,
+) -> Result<T, String> {
+    let key = (track_id.to_owned(), file_path.to_owned());
     loop {
         let mut state = remote_state.lock().map_err(|error| error.to_string())?;
-        if state
-            .active_track_analysis_loads
-            .insert(track_id.to_owned())
-        {
+        if state.active_track_analysis_loads.insert(key.clone()) {
             break;
         }
         drop(
@@ -2551,9 +2652,11 @@ fn get_or_analyze_track_once(
         );
     }
 
-    let result = audio_analysis::get_or_analyze_track(app, track_id, file_path);
+    let result = crate::discovery::with_pending_profile(app, track_id, file_path, |consume| {
+        analyze(app, track_id, file_path, consume)
+    });
     if let Ok(mut state) = remote_state.lock() {
-        state.active_track_analysis_loads.remove(track_id);
+        state.active_track_analysis_loads.remove(&key);
         remote_state.track_analysis_finished.notify_all();
     }
     result
@@ -2592,7 +2695,7 @@ fn reserve_next_track_analysis_prefetch(
         return Ok(None);
     };
     let Some(next_track_id) =
-        next_queue_track_id(&player_state.queue_track_ids, &completed_track_id)
+        next_queue_track_id(&player_state.queue_track_ids, &completed_track_id, player_state.queue_index)
     else {
         return Ok(None);
     };
@@ -2605,10 +2708,14 @@ fn reserve_next_track_analysis_prefetch(
     Ok(Some(next_track_id))
 }
 
-fn next_queue_track_id(queue_track_ids: &[String], completed_track_id: &str) -> Option<String> {
-    let current_index = queue_track_ids
-        .iter()
-        .position(|track_id| track_id == completed_track_id)?;
+fn next_queue_track_id(
+    queue_track_ids: &[String],
+    completed_track_id: &str,
+    queue_index: Option<usize>,
+) -> Option<String> {
+    let current_index = queue_index
+        .filter(|&i| queue_track_ids.get(i).is_some_and(|id| id == completed_track_id))
+        .or_else(|| queue_track_ids.iter().position(|id| id == completed_track_id))?;
     queue_track_ids.get(current_index + 1).cloned()
 }
 
@@ -2618,7 +2725,9 @@ fn prefetch_track_analysis(
     track_id: &str,
 ) -> Result<(), String> {
     let file_path = library::load_track_file_path(app, track_id)?;
-    get_or_analyze_track_once(app, remote_state, track_id, &file_path)?;
+    get_or_analyze_track_once(
+        app, remote_state, track_id, &file_path, audio_analysis::get_or_analyze_track_bytes_with_consumer,
+    )?;
     Ok(())
 }
 
@@ -2665,6 +2774,9 @@ fn handle_tv_session_websocket(
         .unwrap_or("default")
         .to_owned();
     let snapshot = tv_session_snapshot(&app)?;
+    if !request.is_local && !is_local_access_enabled(&remote_state) {
+        return Ok(());
+    }
     write_websocket_text(
         &mut stream,
         &tv_envelope(
@@ -2684,7 +2796,11 @@ fn handle_tv_session_websocket(
         .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(|error| error.to_string())?;
     loop {
-        match read_websocket_frame(&mut stream) {
+        let frame = read_websocket_frame(&mut stream);
+        if !request.is_local && !is_local_access_enabled(&remote_state) {
+            break;
+        }
+        match frame {
             Ok(Some(WebSocketFrame::Text(text))) => {
                 handle_tv_client_message(&remote_state, &session_id, &text)?;
             }
@@ -2823,11 +2939,17 @@ fn tv_session_snapshot(app: &AppHandle) -> Result<Value, String> {
     let track_id = first_track.map(|track| track.id.clone());
     let lyrics = track_id
         .as_deref()
-        .and_then(|id| library::load_track_lyrics(app, id).ok().flatten());
-    let lyrics_lines = lyrics
-        .as_deref()
-        .map(parse_plain_lyrics)
-        .unwrap_or_default();
+        .and_then(|id| library::load_display_lyrics(app, id).ok().flatten());
+    let text = lyrics.as_deref().unwrap_or_default();
+    let cues = library::timed_cues(text);
+    let (lyrics_mode, lyrics_lines) = if cues.is_empty() {
+        ("plain", parse_plain_lyrics(text))
+    } else {
+        let lines = cues.into_iter().enumerate().map(|(index, (start, text))| {
+            json!({ "id": format!("line-{index}"), "text": text, "startSeconds": start })
+        }).collect::<Vec<_>>();
+        ("synced", lines)
+    };
     let queue_items = first_album
         .map(|album| {
             album
@@ -2862,7 +2984,7 @@ fn tv_session_snapshot(app: &AppHandle) -> Result<Value, String> {
         },
         "lyrics": track_id.as_ref().map(|id| json!({
             "trackId": id,
-            "mode": "plain",
+            "mode": lyrics_mode,
             "lines": lyrics_lines,
         })),
         "queue": {
@@ -3444,6 +3566,14 @@ fn content_type(path: &Path) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefetch_follows_the_current_queue_occurrence() {
+        let queue = ["A", "B", "A", "C"].map(str::to_owned);
+        assert_eq!(super::next_queue_track_id(&queue, "A", Some(2)).as_deref(), Some("C"));
+        assert_eq!(super::next_queue_track_id(&queue, "A", None).as_deref(), Some("B"));
+        assert_eq!(super::next_queue_track_id(&queue, "A", Some(1)).as_deref(), Some("B"));
+    }
+
     use super::{
         apply_remote_command_to_player_state, empty_remote_player_state,
         filesystem_frontend_response, gated_remote_access_mode, has_command_gap,

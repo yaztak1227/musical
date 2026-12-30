@@ -1,7 +1,7 @@
 {
   "name": "musical",
   "private": true,
-  "version": "0.6.15",
+  "version": "0.7.0",
   "license": "MIT",
   "author": "yaztak1227@gmail.com",
   "type": "module",
@@ -23,7 +23,7 @@
     "preview": "vite preview",
     "test:mcp": "npm run build:mcp-manifest && node --test tests/mcp/catalog.test.mjs tests/mcp/results.test.mjs tests/mcp/bridge-client.test.mjs",
     "test:mcp:dev-server": "npm run build:mcp && node --test tests/mcp/ai-sdk-sidecar.test.mjs",
-    "test:release-packaging": "node --test tests/release-packaging.test.mjs",
+    "test:release-packaging": "node --test tests/release-packaging.test.mjs tests/release-plan.test.mjs",
     "verify:release": "node scripts/verify-release-bundle.mjs",
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",

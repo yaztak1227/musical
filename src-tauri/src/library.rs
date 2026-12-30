@@ -32,8 +32,12 @@ const LIBRARY_LOAD_PROGRESS_EVENT: &str = "musical-library-load-progress";
 
 mod artwork;
 mod artwork_search;
+pub(crate) mod device_playback;
+pub(crate) mod management;
 mod models;
 mod playlist;
+mod sidecar;
+pub(crate) use sidecar::timed_cues;
 mod storage;
 mod tag_updates;
 mod text;
@@ -51,7 +55,8 @@ pub use models::{
     ArtworkCandidate, ArtworkCandidatePreviewRequest, ArtworkCandidatePreviewResult,
     ArtworkCandidateSearchRequest, ArtworkCandidateSearchResult, ArtworkReleaseInspectRequest,
     ArtworkReleaseInspectResult, ArtworkReleaseTrack, ArtworkSearchProgress,
-    CreatePlaylistFromAlbumRequest, CreatePlaylistRequest, DeletePlaylistRequest,
+    CreatePlaylistFromAlbumRequest, CreatePlaylistRequest, CreatePlaylistWithTracksRequest,
+    DeletedPlaylistRecord, DeletePlaylistRequest, RestoreDeletedPlaylistRequest,
     LibraryLoadProgress, LibraryScanProgress, LibrarySnapshot, LoadPlaylistRequest,
     PlaylistArtworkUpdateRequest, PlaylistArtworkUpdateResult, PlaylistRecord,
     RemovePlaylistTrackRequest, RenamePlaylistRequest, ReorderPlaylistTrackRequest, ScanSummary,
@@ -66,8 +71,9 @@ use playlist::load_playlists;
 pub use playlist::{
     add_track_to_playlist, add_track_to_playlist_for_mcp, add_tracks_to_playlist, create_playlist,
     create_playlist_for_mcp, create_playlist_from_album, create_playlist_from_album_for_mcp,
-    delete_playlist, delete_playlist_for_mcp, load_playlist, remove_playlist_track,
-    rename_playlist, reorder_playlist_track, update_playlist_artwork,
+    create_playlist_with_tracks, delete_playlist, delete_playlist_for_mcp,
+    list_deleted_playlists, load_playlist, remove_playlist_track, rename_playlist,
+    reorder_playlist_track, restore_deleted_playlist, update_playlist_artwork,
 };
 #[cfg(test)]
 use playlist::{
@@ -220,6 +226,20 @@ pub fn load_track_lyrics(app: &AppHandle, track_id: &str) -> Result<Option<Strin
         .ok_or_else(|| format!("library.error.trackNotFound\t{track_id}"))
 }
 
+pub fn load_display_lyrics(app: &AppHandle, track_id: &str) -> Result<Option<String>, String> {
+    let connection = open_database_for_read(&required_app_database_path(app)?)?;
+    let (lyrics, path): (Option<String>, String) = connection
+        .query_row(
+            "SELECT lyrics, file_path FROM tracks WHERE uuid = ?1",
+            [track_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(to_error_string)?
+        .ok_or_else(|| format!("library.error.trackNotFound\t{track_id}"))?;
+    Ok(sidecar::display_text(lyrics, Path::new(&path)))
+}
+
 pub fn load_track_file_path(app: &AppHandle, track_id: &str) -> Result<String, String> {
     let database_path = required_app_database_path(app)?;
     let connection = open_database_for_read(&database_path)?;
@@ -242,6 +262,15 @@ fn load_track_file_path_from_connection(
 }
 
 pub fn scan_folder(app: &AppHandle, folder_path: &str) -> Result<ScanSummary, String> {
+    let _guard = management::lock_file_updates()?;
+    scan_folder_with_progress(app, folder_path, true)
+}
+
+fn scan_folder_with_progress(
+    app: &AppHandle,
+    folder_path: &str,
+    report_progress: bool,
+) -> Result<ScanSummary, String> {
     let canonical_root = normalize_windows_extended_path(
         fs::canonicalize(folder_path)
             .map_err(|error| format!("library.error.folderOpen\t{folder_path}\t{error}"))?,
@@ -269,19 +298,37 @@ pub fn scan_folder(app: &AppHandle, folder_path: &str) -> Result<ScanSummary, St
     let mut pending_albums: HashMap<String, PendingAlbum> = HashMap::new();
     let mut imported_tracks = 0usize;
     let mut skipped_files = 0usize;
-    emit_library_scan_progress(app, "discovering", &canonical_root, 0, 0, 0, 0);
+    let emit_progress = |status, processed, total, imported, skipped| {
+        if report_progress {
+            emit_library_scan_progress(
+                app,
+                status,
+                &canonical_root,
+                processed,
+                total,
+                imported,
+                skipped,
+            );
+        }
+    };
+    emit_progress("discovering", 0, 0, 0, 0);
     let (audio_files, discovery_errors) = find_audio_files(&canonical_root);
+    if !report_progress && discovery_errors > 0 {
+        return Err(format!(
+            "library.error.folderOpen\t{}\t{discovery_errors} unreadable directory entries",
+            canonical_root.display()
+        ));
+    }
     skipped_files += discovery_errors;
-    emit_library_scan_progress(
-        app,
+    emit_progress(
         "reading",
-        &canonical_root,
         0,
         audio_files.len(),
         imported_tracks,
         skipped_files,
     );
 
+    let sidecar_versions = sidecar::versions(&canonical_root, &audio_files)?;
     for (index, path) in audio_files.iter().enumerate() {
         let file_path = path.to_string_lossy().into_owned();
         let uuid = track_uuid(&canonical_root, path)?;
@@ -306,14 +353,15 @@ pub fn scan_folder(app: &AppHandle, folder_path: &str) -> Result<ScanSummary, St
             Ok(file) => file,
             Err(_) => {
                 skipped_files += 1;
-                emit_library_scan_progress_if_needed(
-                    app,
-                    &canonical_root,
-                    index + 1,
-                    audio_files.len(),
-                    imported_tracks,
-                    skipped_files,
-                );
+                if index + 1 == audio_files.len() || (index + 1) % 25 == 0 {
+                    emit_progress(
+                        "reading",
+                        index + 1,
+                        audio_files.len(),
+                        imported_tracks,
+                        skipped_files,
+                    );
+                }
                 continue;
             }
         };
@@ -326,12 +374,11 @@ pub fn scan_folder(app: &AppHandle, folder_path: &str) -> Result<ScanSummary, St
             .and_then(|value| value.to_str())
             .unwrap_or("Unknown Track")
             .to_owned();
-        let title = tag
-            .and_then(|value| clean_tag_text(value.title()))
-            .unwrap_or(file_stem);
-        let artist = tag
-            .and_then(|value| clean_tag_text(value.artist()))
-            .unwrap_or_else(|| "Unknown Artist".to_owned());
+        let tagged_title = tag.and_then(|value| clean_tag_text(value.title()));
+        let tagged_artist = tag.and_then(|value| clean_tag_text(value.artist()));
+        let missing_core_tags = tagged_title.is_none() || tagged_artist.is_none();
+        let title = tagged_title.unwrap_or(file_stem);
+        let artist = tagged_artist.unwrap_or_else(|| "Unknown Artist".to_owned());
         let album_from_tag = tag.and_then(|value| clean_tag_text(value.album()));
         let is_other_album = album_from_tag.is_none();
         let album_title = album_from_tag.unwrap_or_else(|| OTHER_ALBUM_TITLE.to_owned());
@@ -339,7 +386,9 @@ pub fn scan_folder(app: &AppHandle, folder_path: &str) -> Result<ScanSummary, St
             .and_then(|value| value.date())
             .map(|timestamp| i64::from(timestamp.year));
         let genre = tag.and_then(|value| clean_tag_text(value.genre()));
-        let lyrics = read_lyrics(&tagged_file);
+        let lyrics = read_lyrics(&tagged_file).or_else(|| {
+            crate::discovery::read_sidecar(path).and_then(|text| sidecar::searchable_text(&text))
+        });
         let initial_rating = tag.and_then(read_rating);
         let track_number = tag.and_then(|value| value.track()).map(i64::from);
         let disc_number = tag.and_then(|value| value.disk()).map(i64::from);
@@ -376,7 +425,7 @@ pub fn scan_folder(app: &AppHandle, folder_path: &str) -> Result<ScanSummary, St
             pending_album.artwork_path = artwork_path;
         }
         if pending_album.genre.is_none() {
-            pending_album.genre = genre;
+            pending_album.genre.clone_from(&genre);
         }
 
         pending_album.tracks.push(PendingTrack {
@@ -392,22 +441,24 @@ pub fn scan_folder(app: &AppHandle, folder_path: &str) -> Result<ScanSummary, St
             file_size,
             initial_rating,
             lyrics,
+            year,
+            genre,
+            missing_core_tags: missing_core_tags || is_other_album,
         });
         imported_tracks += 1;
-        emit_library_scan_progress_if_needed(
-            app,
-            &canonical_root,
-            index + 1,
-            audio_files.len(),
-            imported_tracks,
-            skipped_files,
-        );
+        if index + 1 == audio_files.len() || (index + 1) % 25 == 0 {
+            emit_progress(
+                "reading",
+                index + 1,
+                audio_files.len(),
+                imported_tracks,
+                skipped_files,
+            );
+        }
     }
 
-    emit_library_scan_progress(
-        app,
+    emit_progress(
         "writing",
-        &canonical_root,
         audio_files.len(),
         audio_files.len(),
         imported_tracks,
@@ -417,15 +468,16 @@ pub fn scan_folder(app: &AppHandle, folder_path: &str) -> Result<ScanSummary, St
         &mut connection,
         &canonical_root,
         pending_albums.into_values().collect(),
+        &sidecar_versions,
     )?;
-    app_settings::update(app, |settings| {
-        settings.last_library_path = Some(canonical_root.to_string_lossy().into_owned());
-    })?;
+    if report_progress {
+        app_settings::update(app, |settings| {
+            settings.last_library_path = Some(canonical_root.to_string_lossy().into_owned());
+        })?;
+    }
 
-    emit_library_scan_progress(
-        app,
+    emit_progress(
         "completed",
-        &canonical_root,
         audio_files.len(),
         audio_files.len(),
         imported_tracks,
@@ -442,27 +494,6 @@ pub fn scan_folder(app: &AppHandle, folder_path: &str) -> Result<ScanSummary, St
     drop(connection);
     crate::search_index::schedule_refresh(app, true);
     Ok(summary)
-}
-
-fn emit_library_scan_progress_if_needed(
-    app: &AppHandle,
-    library_root: &Path,
-    processed: usize,
-    total: usize,
-    imported: usize,
-    skipped: usize,
-) {
-    if processed == total || processed % 25 == 0 {
-        emit_library_scan_progress(
-            app,
-            "reading",
-            library_root,
-            processed,
-            total,
-            imported,
-            skipped,
-        );
-    }
 }
 
 fn emit_library_scan_progress(
@@ -629,6 +660,7 @@ fn write_library(
     connection: &mut Connection,
     canonical_root: &Path,
     mut albums: Vec<PendingAlbum>,
+    sidecar_versions: &sidecar::Versions,
 ) -> Result<(), String> {
     albums.sort_by(|left, right| {
         (&left.artist, &left.title, left.year.unwrap_or_default()).cmp(&(
@@ -640,10 +672,14 @@ fn write_library(
 
     let root_string = canonical_root.to_string_lossy().into_owned();
     let transaction = connection.transaction().map_err(to_error_string)?;
+    management::prepare_catalog(&transaction)?;
+    sidecar::store_versions(&transaction, sidecar_versions)?;
+    let scanned_at = unix_timestamp_millis()?;
     transaction
         .execute_batch(
             "
             DELETE FROM albums;
+            CREATE TEMP TABLE scanned_track_uuids (uuid TEXT PRIMARY KEY);
             ",
         )
         .map_err(to_error_string)?;
@@ -656,7 +692,6 @@ fn write_library(
         )
         .map_err(to_error_string)?;
 
-    let mut seen_track_uuids = Vec::new();
     for album in albums {
         let album_key = normalize_group_key(&album.title);
         let year_label = display_album_year(&album.years);
@@ -699,7 +734,12 @@ fn write_library(
         });
 
         for track in tracks {
-            seen_track_uuids.push(track.uuid.clone());
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO scanned_track_uuids (uuid) VALUES (?1)",
+                    [&track.uuid],
+                )
+                .map_err(to_error_string)?;
             transaction
                 .execute(
                     "INSERT INTO tracks (
@@ -744,6 +784,7 @@ fn write_library(
                     ],
                 )
                 .map_err(to_error_string)?;
+            management::save_track_catalog_entry(&transaction, &track, scanned_at)?;
             if let Some(initial_rating) = track.initial_rating {
                 transaction
                     .execute(
@@ -761,24 +802,13 @@ fn write_library(
         }
     }
 
-    if seen_track_uuids.is_empty() {
-        transaction
-            .execute("DELETE FROM tracks", [])
-            .map_err(to_error_string)?;
-    } else {
-        let placeholders = std::iter::repeat("?")
-            .take(seen_track_uuids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let delete_sql = format!("DELETE FROM tracks WHERE uuid NOT IN ({placeholders})");
-        transaction
-            .execute(
-                &delete_sql,
-                rusqlite::params_from_iter(seen_track_uuids.iter()),
-            )
-            .map_err(to_error_string)?;
-    }
-
+    transaction
+        .execute_batch(
+            "DELETE FROM tracks WHERE uuid NOT IN (SELECT uuid FROM scanned_track_uuids);
+             DELETE FROM track_catalog WHERE uuid NOT IN (SELECT uuid FROM scanned_track_uuids);
+             DROP TABLE scanned_track_uuids;",
+        )
+        .map_err(to_error_string)?;
     transaction.commit().map_err(to_error_string)
 }
 

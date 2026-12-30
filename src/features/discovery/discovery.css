@@ -1,0 +1,30 @@
+.mix-trigger, .library-menu-content .library-tools-trigger { justify-content: flex-start; min-height: 38px; }
+.mix-shade { position:fixed; inset:0; z-index:100; background:rgb(10 12 22 / 48%); }
+.mix-dialog {
+  position:fixed; z-index:101; top:50%; left:50%; transform:translate(-50%,-50%);
+  width:min(820px,94vw); max-height:90dvh; padding:22px; border-radius:18px;
+  overflow:auto; background:var(--app-panel); color:var(--app-ink); box-shadow:0 24px 80px var(--app-shadow);
+}
+.mix-dialog header,.mix-index,.mix-seed { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.mix-dialog h2 { font-size:1.22rem; font-weight:700; }
+.mix-modes,.mix-body,.mix-fields,.mix-dialog form,.mix-dialog label { display:grid; gap:12px; min-width:0; }
+.mix-modes { grid-template-columns:repeat(3,1fr); margin:18px 0; padding:4px; gap:4px; background:var(--app-surface); border-radius:12px; }
+.mix-body,.mix-fields { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.mix-body { gap:22px; }
+.mix-dialog form { align-content:start; }
+.mix-dialog label { gap:5px; font-size:.8rem; font-weight:550; }
+.mix-dialog :is(input,select) { font:inherit; font-weight:400; color:var(--app-ink); background:var(--app-panel); width:100%; min-width:0; height:38px; padding:0 9px; border:1px solid var(--app-line); border-radius:8px; }
+.mix-index,.mix-seed { flex-wrap:wrap; font-size:.85rem; }
+.mix-seed { justify-content:flex-start; overflow-wrap:anywhere; }
+.mix-result { border:1px solid var(--app-line); border-radius:12px; padding:14px; min-height:120px; font-size:.87rem; }
+.mix-save-form { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:10px 0; }
+.mix-save-form input { flex:1 1 150px; min-width:0; }
+.mix-result ol { overflow:auto; max-height:39dvh; margin-top:8px; }
+.mix-result li { display:grid; padding:9px 0; border-top:1px solid var(--app-line); overflow-wrap:anywhere; }
+.mix-result span,.mix-result p { color:var(--app-muted); }
+.mix-result p { margin:6px 0; line-height:1.6; }
+@media(max-width:680px) {
+  .mix-dialog { padding:14px; }
+  .mix-body { grid-template-columns:1fr; }
+  .mix-modes button { font-size:12px; padding:4px; gap:4px; }
+}

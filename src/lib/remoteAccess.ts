@@ -12,6 +12,7 @@ export type PublicDevTunnelInfo = {
 
 export type LocalDevAccessInfo = {
   available: boolean;
+  guestOnly?: boolean;
   enabled: boolean;
   host: string | null;
   port: number;
@@ -19,6 +20,9 @@ export type LocalDevAccessInfo = {
 };
 
 export type RemoteAccessMode = "off" | "lan" | "open";
+
+// Guest invitations are session-only and must never restore full LAN access.
+export type RemoteAccessSelection = RemoteAccessMode | "guest";
 
 export async function renderRemoteAccessQrCode(url: string | null) {
   if (!url) return null;
@@ -65,15 +69,16 @@ export async function setPublicDevTunnel(enabled: boolean) {
   return tunnelInfo;
 }
 
-export async function setLocalDevAccess(enabled: boolean) {
+export async function setLocalDevAccess(enabled: boolean, guestOnly = false) {
   if (isTauriRuntime) {
     const accessInfo = await localApiRequest<LocalDevAccessInfo>(localDevAccessApiPath, {
-      body: JSON.stringify({ enabled }),
+      body: JSON.stringify({ enabled, guestOnly }),
       headers: { "Content-Type": "application/json" },
       method: "POST",
     });
 
-    if (!isLocalDevAccessInfo(accessInfo) || (enabled && (!accessInfo.available || !accessInfo.url))) {
+    if (!isLocalDevAccessInfo(accessInfo) || Boolean(accessInfo.guestOnly) !== guestOnly
+      || ((enabled || guestOnly) && (!accessInfo.available || !accessInfo.url))) {
       throw new Error("No LAN address is available");
     }
 

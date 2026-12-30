@@ -9,7 +9,7 @@ import {
   type SyntheticEvent,
   type TouchEvent,
 } from "react";
-import { ArrowDown, ArrowUp, Ellipsis, ExternalLink, ImagePlus, ListMusic, Pencil, Play, Plus, RefreshCw, Save, ScrollText, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Ellipsis, ExternalLink, ImagePlus, ListEnd, ListMusic, ListStart, Pencil, Play, Plus, RefreshCw, Save, ScrollText, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
@@ -17,6 +17,7 @@ import { formatTrackDuration } from "@/lib/formatUtils";
 import { getPlaylistArtworkSrc, localizeLibraryText } from "@/lib/libraryUtils";
 import type { TFunction } from "@/types/app";
 import type { Album, EntityId, Playlist, Track } from "@/types/audio";
+import type { QueuePlacement } from "@/features/playback/domain/playbackQueue";
 
 type PlaylistTrackEntry = {
   album: Album | null;
@@ -25,6 +26,7 @@ type PlaylistTrackEntry = {
 };
 
 type SelectedPlaylistPanelProps = {
+  activeTrackIndex: number | null;
   albumPanelRef: RefObject<HTMLElement | null>;
   currentTrack: Track | null;
   isAlbumPanelCollapsed: boolean;
@@ -43,8 +45,9 @@ type SelectedPlaylistPanelProps = {
   onOpenTrackDetail: (track: Track) => void;
   onOpenTrackLyrics: (track: Track) => void;
   onChooseArtwork: (playlist: Playlist) => void;
-  onPlayPlaylistTrack: (track: Track, playlist: Playlist) => void;
+  onPlayPlaylistTrack: (track: Track, playlist: Playlist, index: number) => void;
   onPlayPlaylist: (playlist: Playlist) => void;
+  onEnqueueTrack: (track: Track, placement: QueuePlacement) => void;
   onReloadPlaylist: () => void;
   onRemoveTrack: (playlist: Playlist, trackIndex: number) => void;
   onRenamePlaylist: (playlist: Playlist, name: string) => void;
@@ -60,6 +63,7 @@ type SelectedPlaylistPanelProps = {
 export function SelectedPlaylistPanel({
   albumPanelRef,
   currentTrack,
+  activeTrackIndex,
   isAlbumPanelCollapsed,
   onAlbumPanelPointerCancel,
   onAlbumPanelPointerDown,
@@ -78,6 +82,7 @@ export function SelectedPlaylistPanel({
   onChooseArtwork,
   onPlayPlaylistTrack,
   onPlayPlaylist,
+  onEnqueueTrack,
   onReloadPlaylist,
   onRemoveTrack,
   onRenamePlaylist,
@@ -281,7 +286,7 @@ export function SelectedPlaylistPanel({
           trackEntries.map(({ album, track, trackIndex }, displayIndex) => {
             const trackRowClassName = [
               "track-list-row",
-              track.id === currentTrack?.id ? "active-track-row" : "",
+              displayIndex === activeTrackIndex && track.id === currentTrack?.id ? "active-track-row" : "",
               track.id === selectedTrackId ? "selected-track-row" : "",
             ]
               .filter(Boolean)
@@ -301,7 +306,7 @@ export function SelectedPlaylistPanel({
                       className="track-play-button musical-ripple-button"
                       disabled={!album}
                       onClick={() => {
-                        if (album) onPlayPlaylistTrack(track, playlist);
+                        if (album) onPlayPlaylistTrack(track, playlist, displayIndex);
                       }}
                       title={`${t("player.play")} ${localizeLibraryText(track.title, t)}`}
                       type="button"
@@ -358,6 +363,20 @@ export function SelectedPlaylistPanel({
                       <Ellipsis aria-hidden="true" />
                     </summary>
                     <div className="track-row-menu-popover">
+                      <button onClick={(event) => {
+                        event.currentTarget.closest("details")?.removeAttribute("open");
+                        onEnqueueTrack(track, "next");
+                      }} type="button">
+                        <ListStart aria-hidden="true" />
+                        <span>{t("playbackExtra.playNext")}</span>
+                      </button>
+                      <button onClick={(event) => {
+                        event.currentTarget.closest("details")?.removeAttribute("open");
+                        onEnqueueTrack(track, "end");
+                      }} type="button">
+                        <ListEnd aria-hidden="true" />
+                        <span>{t("playbackExtra.addToQueue")}</span>
+                      </button>
                       {album ? (
                         <button
                           aria-label={t("playlists.jumpToAlbum", { album: albumTitle })}

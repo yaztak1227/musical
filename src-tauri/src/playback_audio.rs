@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{BufWriter, Seek, SeekFrom, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::UNIX_EPOCH,
@@ -19,7 +19,39 @@ use tauri::{AppHandle, Manager};
 
 const PLAYBACK_CACHE_DIR: &str = "playback-audio";
 const MAX_PLAYBACK_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_GAPLESS_SOURCE_BYTES: u64 = 24 * 1024 * 1024;
 static PLAYBACK_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[tauri::command]
+pub async fn read_gapless_playback_source(
+    app: AppHandle,
+    track_id: String,
+) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let track_path = crate::library::load_track_file_path(&app, &track_id)?;
+        let cache_dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|error| error.to_string())?
+            .join(PLAYBACK_CACHE_DIR);
+        let source = prepare_playback_file(Path::new(&track_path), &cache_dir)?;
+        let file = File::open(source).map_err(|error| error.to_string())?;
+        let size = file.metadata().map_err(|error| error.to_string())?.len();
+        if size > MAX_GAPLESS_SOURCE_BYTES {
+            return Ok(tauri::ipc::Response::new(Vec::new()));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(MAX_GAPLESS_SOURCE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > MAX_GAPLESS_SOURCE_BYTES {
+            bytes.clear();
+        }
+        Ok(tauri::ipc::Response::new(bytes))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
 
 pub fn prepare_playback_source(app: &AppHandle, file_path: &str) -> Result<String, String> {
     let source = Path::new(file_path);

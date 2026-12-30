@@ -370,6 +370,17 @@ test("creates an empty playlist", async ({ page }) => {
 
   await page.getByRole("tab", { name: "Playlists" }).click();
   await page.locator(".playlist-card").first().click();
+  page.once("dialog", async (dialog) => {
+    expect(dialog.message()).toContain("Night Drive (2 tracks)");
+    await dialog.dismiss();
+  });
+  await page.getByRole("button", { name: "Delete Night Drive" }).click();
+  await expect(selectedPlaylistRegion).toContainText("Night Drive");
+  await expect(page.getByLabel("Player")).toContainText("From Night Drive");
+  page.once("dialog", async (dialog) => {
+    expect(dialog.message()).toContain("Night Drive (2 tracks)");
+    await dialog.accept();
+  });
   await page.getByRole("button", { name: "Delete Night Drive" }).click();
   await expect(page.getByText("No playlists yet.")).toBeVisible();
 });
@@ -584,6 +595,7 @@ test("syncs shuffle state when applying remote play commands", async ({ page }) 
       refreshLibrary: async () => undefined,
       refreshPlaylist: async () => undefined,
       repeatMode: "off" as const,
+      restartListeningEpisode: () => undefined,
       resetPlayerPosition: () => undefined,
       seekTo: () => undefined,
       selectAlbum: () => undefined,
@@ -902,6 +914,17 @@ test("shows and toggles the player queue popover", async ({ page }) => {
   await expect(queuePopover).toBeVisible();
   await queueToggle.click();
   await expect(queuePopover).not.toBeVisible();
+});
+
+test("opens player mode even when a WebView suspends animation frames", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator(".visualizer-open-icon-button")).toBeVisible();
+  await page.evaluate(() => {
+    window.requestAnimationFrame = () => 0;
+    document.querySelector<HTMLButtonElement>(".visualizer-open-icon-button")!.click();
+  });
+  await expect(page.locator(".visualizer-canvas")).toHaveCount(5);
+  await expect(page.locator(".visualizer-loading-overlay")).toHaveCount(0);
 });
 
 test("shows an immediate player-mode shell while the visualizer module is loading", async ({ page }) => {

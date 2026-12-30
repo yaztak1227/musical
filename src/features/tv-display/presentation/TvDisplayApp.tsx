@@ -1,5 +1,6 @@
-import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownAZ, ArrowUpAZ, CalendarDays, Disc3, FileText, ListMusic, Pause, Play, SkipBack, SkipForward, StepBack, StepForward, UserRound } from "lucide-react";
+import { lyricCues } from "../../discovery/lyrics";
+import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowDownAZ, ArrowUpAZ, CalendarDays, Disc3, FileText, Heart, ListMusic, Monitor, Pause, Play, SkipBack, SkipForward, Sparkles, StepBack, StepForward, UserRound } from "lucide-react";
 import { getInitialLocale, translate } from "../../../i18n";
 import type { TvAudioAnalysisFrame, TvCandidatePrompt, TvCommandResult, TvDisplayMessage, TvLyricsState, TvQueueState, TvSessionSnapshot } from "../domain/tvDisplayMessage";
 import { mockTvLibrarySnapshot, mockTvSessionSnapshot } from "../infrastructure/mockTvDisplayState";
@@ -8,6 +9,7 @@ import type { AlbumSortDirection, AlbumSortMode } from "../../../types/app";
 import { compareAlbums, getArtworkSrc } from "../../../lib/libraryUtils";
 import { isMockDataRuntime } from "../../../lib/backend";
 import { FireTvPlayerVisualizer } from "./FireTvPlayerVisualizer";
+import { createDeviceKey, postDeviceRequest, type PlaybackTransfer, type TvHandoffStatus, type TvMood } from "../../device-playback/devicePlaybackApi";
 
 type TvDisplayAppProps = {
   snapshot?: TvSessionSnapshot;
@@ -19,7 +21,12 @@ type FireTvDiagnosticsEvent = CustomEvent<{ memory?: FireTvMemoryInfo }>;
 type TvSurfaceTab = "player" | "albums" | "tracks";
 type TvCollectionMode = "albums" | "playlists";
 type TvSidePanelMode = "queue" | "lyrics";
-type FocusZone = "controls" | "collectionTabs" | "albums" | "albumSort" | "tracks" | "sidePanelTabs" | "sidePanel" | "prompt";
+type FocusZone = "controls" | "actions" | "collectionTabs" | "albums" | "albumSort" | "tracks" | "sidePanelTabs" | "sidePanel" | "prompt";
+type PlaybackRequest = {
+  playing: boolean;
+  positionSeconds: number;
+  report?: (success: boolean) => void;
+};
 type FireTvMemoryInfo = {
   availableMb?: number;
   maxMb: number;
@@ -57,11 +64,15 @@ const visibleAlbumCount = albumGridColumns * visibleAlbumRows;
 const visibleTrackCount = 7;
 const visibleQueueCount = 3;
 const sidePanelModes: TvSidePanelMode[] = ["queue", "lyrics"];
+const moodPresets: TvMood[] = ["calm", "upbeat", "melancholy"];
 
 export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const sessionSocketRef = useRef<WebSocket | null>(null);
-  const pendingAutoplayRef = useRef(false);
+  const handledOfferRef = useRef<string | null>(null);
+  const [televisionId] = useState(createDeviceKey);
+  const [playingCollection, setPlayingCollection] = useState<Album | null>(null);
+  const [playbackRequest, setPlaybackRequest] = useState<PlaybackRequest | null>(null);
   const [sessionSnapshot, setSessionSnapshot] = useState<TvSessionSnapshot>(snapshot);
   const [albums, setAlbums] = useState<Album[]>([]);
   const [playlists, setPlaylists] = useState<Album[]>([]);
@@ -77,6 +88,16 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
   const [focusedPromptIndex, setFocusedPromptIndex] = useState(0);
   const [focusZone, setFocusZone] = useState<FocusZone>("albums");
   const [focusedControlIndex, setFocusedControlIndex] = useState(1);
+  const [focusedActionIndex, setFocusedActionIndex] = useState(0);
+  const [favoriteOverrides, setFavoriteOverrides] = useState<Record<string, boolean>>({});
+  const [favoriteBusy, setFavoriteBusy] = useState(false);
+  const [deviceStatus, setDeviceStatus] = useState<string | null>(null);
+  const [pendingDesktopHandoff, setPendingDesktopHandoff] = useState<{ id: string; trackId: string } | null>(null);
+  const [tvHandoffStatus, setTvHandoffStatus] = useState<TvHandoffStatus | null>(null);
+  const [isMoodPickerOpen, setIsMoodPickerOpen] = useState(false);
+  const [focusedMoodIndex, setFocusedMoodIndex] = useState(0);
+  const [moodBusy, setMoodBusy] = useState(false);
+  const [moodStatus, setMoodStatus] = useState<string | null>(null);
   const [sidePanelMode, setSidePanelMode] = useState<TvSidePanelMode>("queue");
   const [focusedSidePanelMode, setFocusedSidePanelMode] = useState<TvSidePanelMode>("queue");
   const [activeSurfaceTab, setActiveSurfaceTab] = useState<TvSurfaceTab>(() => {
@@ -110,21 +131,25 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
   const focusedSortMode = tvAlbumSortModes[focusedSortIndex] ?? "title";
   const focusedCollection = activeCollections[focusedAlbumIndex] ?? null;
   const selectedCollection = activeCollections[selectedAlbumIndex] ?? null;
-  const selectedAlbum = selectedCollection;
+  const selectedAlbum = playingCollection ?? selectedCollection;
   const currentTrack = selectedAlbum?.tracks[selectedTrackIndex] ?? null;
-  const focusedTrack = selectedAlbum?.tracks[focusedTrackIndex] ?? null;
+  const focusedTrack = selectedCollection?.tracks[focusedTrackIndex] ?? null;
+  const libraryTracks = useMemo(() => new Map(
+    [...playlists, ...albums].flatMap((album) => album.tracks.map((track) => [String(track.id), { album, track }] as const)),
+  ), [albums, playlists]);
   const visibleAlbumStartIndex = getWindowStart(focusedAlbumIndex, activeCollections.length, visibleAlbumCount, albumGridColumns);
-  const visibleTrackStartIndex = getTrackWindowStart(focusedTrackIndex, selectedAlbum?.tracks.length ?? 0);
+  const visibleTrackStartIndex = getTrackWindowStart(focusedTrackIndex, selectedCollection?.tracks.length ?? 0);
   const audioUrl = currentTrack?.filePath ? makeMediaStreamUrl(currentTrack.filePath) : "";
-  const player = makePlayerState(selectedAlbum, currentTrack, isPlaying, duration, currentTime, sessionSnapshot);
-  const queue = selectedAlbum && currentTrack ? makeQueueState(selectedAlbum, currentTrack) : sessionSnapshot.queue;
+  const playerAlbum = libraryTracks.get(String(currentTrack?.id))?.album ?? selectedAlbum;
+  const player = makePlayerState(playerAlbum, currentTrack, isPlaying, duration, currentTime, sessionSnapshot);
+  const queue = selectedAlbum && currentTrack ? makeQueueState(selectedAlbum, selectedTrackIndex, libraryTracks) : sessionSnapshot.queue;
   const lyrics = trackLyrics ?? sessionSnapshot.lyrics;
   const lyricsLines = visibleLyricsLines(lyrics, currentTime);
   const queueItems = queue?.items ?? [];
   const visibleQueueStartIndex = getQueueWindowStart(focusedQueueIndex, queueItems.length);
   const effectiveDuration = duration || player.durationSeconds;
   const progress = effectiveDuration > 0 ? Math.min(100, (currentTime / effectiveDuration) * 100) : 0;
-  const playerArtworkUrl = selectedAlbum ? getArtworkSrc(selectedAlbum) || player.artworkUrl : player.artworkUrl;
+  const playerArtworkUrl = player.artworkUrl;
   const playerStyle = playerArtworkUrl
     ? ({ "--tv-player-artwork-bg": `url("${playerArtworkUrl.replace(/"/g, '\\"')}")` } as CSSProperties)
     : undefined;
@@ -133,6 +158,9 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
   const sortDirectionLabel = albumSortDirection === "asc" ? t("sort.ascending") : t("sort.descending");
   const hasLyrics = (lyrics?.lines.length ?? 0) > 0;
   const isSidePanelOpen = activeSurfaceTab === "player";
+  const isFavorite = currentTrack
+    ? favoriteOverrides[String(currentTrack.id)] ?? libraryTracks.get(String(currentTrack.id))?.track.isFavorite ?? currentTrack.isFavorite ?? false
+    : false;
 
   useEffect(() => {
     currentTimeRef.current = currentTime;
@@ -176,6 +204,10 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
         const nextCollections = makeTvCollections(librarySnapshot, t);
         setAlbums(nextCollections.albums);
         setPlaylists(nextCollections.playlists);
+        setFavoriteOverrides((current) => {
+          const favorites = new Map(librarySnapshot.albums.flatMap((album) => album.tracks.map((track) => [String(track.id), Boolean(track.isFavorite)] as const)));
+          return Object.fromEntries(Object.entries(current).filter(([id, favorite]) => favorites.get(id) !== favorite));
+        });
         setLibraryError(null);
       } catch {
         if (!isActive) return;
@@ -209,8 +241,10 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
   useEffect(() => {
     const trackCount = selectedAlbum?.tracks.length ?? 0;
     setSelectedTrackIndex((index) => clampIndex(index, trackCount));
-    setFocusedTrackIndex((index) => clampIndex(index, trackCount));
   }, [selectedAlbum]);
+  useEffect(() => {
+    setFocusedTrackIndex((index) => clampIndex(index, selectedCollection?.tracks.length ?? 0));
+  }, [selectedCollection]);
 
   useEffect(() => {
     setFocusedQueueIndex((index) => clampIndex(index, queueItems.length));
@@ -218,6 +252,7 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
 
   useEffect(() => {
     setFocusZone(activeSurfaceTab === "player" ? "controls" : activeSurfaceTab);
+    setIsMoodPickerOpen(false);
   }, [activeSurfaceTab]);
 
   useEffect(() => {
@@ -225,8 +260,21 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
     if (!hasLyrics && focusedSidePanelMode === "lyrics") setFocusedSidePanelMode("queue");
   }, [focusedSidePanelMode, hasLyrics, sidePanelMode]);
 
-  useEffect(() => {
+  // DPAD movement and Enter can arrive in adjacent frames. Bind handlers
+  // with the committed focus zone before the next key reaches the window.
+  useLayoutEffect(() => {
     const handleRemoteKey = (key: string | undefined) => {
+      if (isMoodPickerOpen) {
+        if (key === "Escape") setIsMoodPickerOpen(false);
+        if (key === "ArrowLeft" || key === "ArrowUp") setFocusedMoodIndex((index) => Math.max(0, index - 1));
+        if (key === "ArrowRight" || key === "ArrowDown") setFocusedMoodIndex((index) => Math.min(moodPresets.length, index + 1));
+        if (key === "Enter" || key === " ") {
+          const mood = moodPresets[focusedMoodIndex];
+          if (mood) void playMoodMix(mood);
+          else setIsMoodPickerOpen(false);
+        }
+        return;
+      }
       if (activePrompt && /^[1-9]$/.test(key ?? "")) {
         choosePromptCandidate(Number(key) - 1);
       } else if (key === "ArrowLeft" || key === "ArrowRight") {
@@ -247,7 +295,10 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
         void playAdjacentTrack(1);
       }
     };
-    const handleKeyDown = (event: KeyboardEvent) => handleRemoteKey(event.key);
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.key === "Enter" || event.key === " ") && event.target instanceof HTMLButtonElement) return;
+      handleRemoteKey(event.key);
+    };
     const handleFireTvKey = (event: Event) => handleRemoteKey((event as FireTvRemoteKeyEvent).detail?.key);
     const handleFireTvTab = (event: Event) => {
       const tab = (event as FireTvTabEvent).detail?.tab;
@@ -363,10 +414,143 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
   }, []);
 
   useEffect(() => {
-    if (!audioUrl || !pendingAutoplayRef.current) return;
-    pendingAutoplayRef.current = false;
-    void playAudio();
-  }, [audioUrl, currentTrack?.id]);
+    const audio = audioRef.current;
+    if (!playbackRequest || !audio) return;
+    const abort = new AbortController();
+    let active = true;
+    let reported = false;
+    const finish = (success: boolean) => {
+      if (!active || reported) return;
+      reported = true;
+      playbackRequest.report?.(success);
+      setPlaybackRequest((current) => current === playbackRequest ? null : current);
+    };
+
+    const start = async () => {
+      if (!active || reported) return;
+      try {
+        audio.pause();
+        await restoreTvPosition(audio, playbackRequest.positionSeconds, abort.signal);
+        if (!active) return;
+        setCurrentTime(audio.currentTime);
+        if (playbackRequest.playing) await audio.play();
+        if (!active) return;
+        setIsPlaying(playbackRequest.playing);
+        reportPlayerEvent(playbackRequest.playing ? "play" : "pause", player.trackId, audio.currentTime);
+        finish(true);
+      } catch {
+        if (!active) return;
+        setIsPlaying(false);
+        setPlaybackError(t("tvDisplay.audioError"));
+        finish(false);
+      }
+    };
+    const handleMetadata = () => void start();
+    const handleLoadError = () => finish(false);
+    if (!audioUrl) finish(false);
+    else if (audio.currentSrc === audioUrl && audio.readyState >= HTMLMediaElement.HAVE_METADATA) void start();
+    else {
+      audio.addEventListener("loadedmetadata", handleMetadata, { once: true });
+      audio.addEventListener("error", handleLoadError, { once: true });
+    }
+    return () => {
+      active = false;
+      abort.abort();
+      audio.removeEventListener("loadedmetadata", handleMetadata);
+      audio.removeEventListener("error", handleLoadError);
+    };
+  }, [audioUrl, playbackRequest, player.trackId, t]);
+
+  useEffect(() => {
+    if (shouldUseMockLibrary) return;
+    let active = true;
+    let inFlight = false;
+    async function poll() {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const status = await postDeviceRequest<TvHandoffStatus>("/api/tv/handoff/poll", { televisionId });
+        if (active) setTvHandoffStatus(status);
+      } catch {
+        if (active) setTvHandoffStatus(null);
+      } finally {
+        inFlight = false;
+      }
+    }
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1_200);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [shouldUseMockLibrary, televisionId]);
+
+  useEffect(() => {
+    const offer = tvHandoffStatus?.offer;
+    if (!offer || handledOfferRef.current === offer.id || !libraryTracks.size) return;
+    handledOfferRef.current = offer.id;
+    const transferredTracks = offer.playback.queueTrackIds
+      .flatMap((id) => libraryTracks.get(id)?.track ?? []);
+    const current = libraryTracks.get(offer.playback.trackId);
+    const acknowledge = async (success: boolean) => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const { completed } = await postDeviceRequest<{ completed: boolean }>("/api/tv/handoff/ack", {
+            handoffId: offer.id, success, televisionId,
+          });
+          if (!completed && success && current?.track.filePath && audioRef.current?.currentSrc === makeMediaStreamUrl(current.track.filePath)) {
+            audioRef.current.pause();
+            setIsPlaying(false);
+          }
+          setDeviceStatus(t(completed ? "devicesExtra.handoffComplete" : "devicesExtra.handoffFailed"));
+          return;
+        } catch {
+          // Acknowledgments are idempotent when the response is lost.
+        }
+      }
+      setDeviceStatus(t("devicesExtra.handoffFailed"));
+    };
+    if (!current) {
+      void acknowledge(false);
+      return;
+    }
+    const sourcePlaylist = playlists.find((playlist) => String(playlist.id) === `playlist:${offer.playback.playlistId}`);
+    const collection = { ...(sourcePlaylist ?? current.album), tracks: transferredTracks };
+    const index = offer.playback.queueIndex != null
+      && String(transferredTracks[offer.playback.queueIndex]?.id) === offer.playback.trackId
+      ? offer.playback.queueIndex
+      : transferredTracks.findIndex((track) => String(track.id) === offer.playback.trackId);
+    if (index < 0) collection.tracks = [current.track, ...transferredTracks];
+    setPlayingCollection(collection);
+    setSelectedTrackIndex(Math.max(index, 0));
+    setPlaybackRequest({
+      playing: offer.playback.playing,
+      positionSeconds: offer.playback.time,
+      report: (success) => void acknowledge(success),
+    });
+    setPlaybackError(null);
+    setDeviceStatus(t("devicesExtra.handoffPending"));
+  }, [libraryTracks, playlists, t, televisionId, tvHandoffStatus]);
+
+  useEffect(() => {
+    const status = tvHandoffStatus?.toDesktop;
+    if (!pendingDesktopHandoff || status?.id !== pendingDesktopHandoff.id || status.status === "pending") return;
+    if (status.status === "completed" && String(currentTrack?.id) === pendingDesktopHandoff.trackId) {
+      audioRef.current?.pause();
+      setIsPlaying(false);
+    }
+    setPendingDesktopHandoff(null);
+    setDeviceStatus(t(status.status === "completed" ? "devicesExtra.handoffComplete" : "devicesExtra.handoffFailed"));
+  }, [currentTrack?.id, pendingDesktopHandoff, t, tvHandoffStatus]);
+
+  useEffect(() => {
+    if (!pendingDesktopHandoff) return;
+    const timer = window.setTimeout(() => {
+      setPendingDesktopHandoff(null);
+      setDeviceStatus(t("devicesExtra.handoffFailed"));
+    }, 18_000);
+    return () => window.clearTimeout(timer);
+  }, [pendingDesktopHandoff, t]);
 
   function applyTvDisplayMessage(message: TvDisplayMessage) {
     if (message.type === "session_snapshot") {
@@ -460,6 +644,10 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
     if (activePrompt) {
       setFocusedPromptIndex((index) => clamp(index + delta, 0, Math.max(0, activePrompt.candidates.length - 1)));
     } else if (activeSurfaceTab === "player") {
+      if (focusZone === "actions") {
+        setFocusedActionIndex((index) => clamp(index + delta, 0, 2));
+        return;
+      }
       if (focusZone === "sidePanelTabs") {
         moveSidePanelTabFocus(delta);
         return;
@@ -484,7 +672,7 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
       }
       setFocusedAlbumIndex((index) => clamp(index + delta, 0, Math.max(0, activeCollections.length - 1)));
     } else if (activeSurfaceTab === "tracks") {
-      setFocusedTrackIndex((index) => clamp(index + delta, 0, Math.max(0, (selectedAlbum?.tracks.length ?? 1) - 1)));
+      setFocusedTrackIndex((index) => clampIndex(index + delta, selectedCollection?.tracks.length ?? 0));
     }
   }
 
@@ -496,7 +684,11 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
     if (activeSurfaceTab === "player") {
       if (focusZone === "controls") {
         setFocusedSidePanelMode(sidePanelMode);
-        setFocusZone("sidePanelTabs");
+        setFocusZone(delta > 0 ? "actions" : "sidePanelTabs");
+        return;
+      }
+      if (focusZone === "actions") {
+        setFocusZone(delta > 0 ? "sidePanelTabs" : "controls");
         return;
       }
       if (focusZone === "sidePanelTabs") {
@@ -530,7 +722,7 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
       return;
     }
     if (activeSurfaceTab === "tracks") {
-      setFocusedTrackIndex((index) => clamp(index + delta, 0, Math.max(0, (selectedAlbum?.tracks.length ?? 1) - 1)));
+      setFocusedTrackIndex((index) => clampIndex(index + delta, selectedCollection?.tracks.length ?? 0));
       return;
     }
   }
@@ -539,6 +731,12 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
     if (activePrompt) {
       choosePromptCandidate(focusedPromptIndex);
     } else if (activeSurfaceTab === "player") {
+      if (focusZone === "actions") {
+        if (focusedActionIndex === 0) await toggleFavorite();
+        if (focusedActionIndex === 1) openMoodPicker();
+        if (focusedActionIndex === 2) await sendToDesktop();
+        return;
+      }
       if (focusZone === "sidePanelTabs") {
         setPlayerSidePanel(focusedSidePanelMode);
         return;
@@ -559,7 +757,7 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
       }
       await playAlbum(focusedAlbumIndex);
     } else if (activeSurfaceTab === "tracks") {
-      await playTrack(focusedTrackIndex);
+      playTrack(focusedTrackIndex, selectedCollection);
     }
   }
 
@@ -569,37 +767,30 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
     if (index === 2) seekBy(15);
   }
 
-  async function playAlbum(albumIndex: number) {
+  function playAlbum(albumIndex: number) {
     const nextAlbum = activeCollections[albumIndex];
     if (!nextAlbum) return;
     setSelectedAlbumIndex(albumIndex);
     setFocusedAlbumIndex(albumIndex);
-    setSelectedTrackIndex(0);
     setFocusedTrackIndex(0);
-    setPlaybackError(null);
-    pendingAutoplayRef.current = true;
-    if (String(nextAlbum.tracks[0]?.id) === String(currentTrack?.id)) {
-      await playAudio();
-    }
+    playTrack(0, nextAlbum);
   }
 
-  async function playTrack(trackIndex: number) {
-    const track = selectedAlbum?.tracks[trackIndex];
-    if (!track) return;
+  function playTrack(trackIndex: number, collection = selectedAlbum) {
+    const track = collection?.tracks[trackIndex];
+    if (!collection || !track) return;
+    setPlayingCollection(collection);
     setSelectedTrackIndex(trackIndex);
     setFocusedTrackIndex(trackIndex);
-    pendingAutoplayRef.current = true;
-    if (String(track.id) === String(currentTrack?.id)) {
-      await playAudio();
-    }
+    setPlaybackError(null);
+    setPlaybackRequest({ playing: true, positionSeconds: track.id === currentTrack?.id && trackIndex === selectedTrackIndex ? currentTimeRef.current : 0 });
   }
 
   async function playQueueItem(queueIndex: number) {
     const item = queueItems[queueIndex];
     if (!item) return;
-    const trackIndex = selectedAlbum?.tracks.findIndex((track) => String(track.id) === String(item.trackId)) ?? -1;
-    if (trackIndex >= 0) {
-      await playTrack(trackIndex);
+    if (selectedAlbum?.tracks[queueIndex]) {
+      playTrack(queueIndex);
       return;
     }
     sendTvClientMessage({
@@ -612,7 +803,7 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
     const trackCount = selectedAlbum?.tracks.length ?? 0;
     if (trackCount === 0) return;
     const nextIndex = (selectedTrackIndex + delta + trackCount) % trackCount;
-    await playTrack(nextIndex);
+    playTrack(nextIndex);
   }
 
   async function playAudio() {
@@ -624,6 +815,7 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
 
     try {
       setPlaybackError(null);
+      if (selectedAlbum && !playingCollection) setPlayingCollection(selectedAlbum);
       await audio.play();
       setIsPlaying(true);
       reportPlayerEvent("play", player.trackId, audio.currentTime);
@@ -655,6 +847,77 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
     setCurrentTime(nextTime);
     if (audio) audio.currentTime = nextTime;
     reportPlayerEvent("seek", player.trackId, nextTime);
+  }
+
+  async function toggleFavorite() {
+    if (!currentTrack || favoriteBusy) return;
+    const trackId = String(currentTrack.id);
+    const next = !isFavorite;
+    setFavoriteBusy(true);
+    setDeviceStatus(null);
+    try {
+      if (!shouldUseMockLibrary) await postDeviceRequest("/api/tv/favorite", { isFavorite: next, trackId });
+      setFavoriteOverrides((current) => ({ ...current, [trackId]: next }));
+    } catch {
+      setDeviceStatus(t("devicesExtra.favoriteFailed"));
+    } finally {
+      setFavoriteBusy(false);
+    }
+  }
+
+  function openMoodPicker() {
+    setFocusedMoodIndex(0);
+    setIsMoodPickerOpen(true);
+    setMoodStatus(null);
+  }
+
+  async function playMoodMix(preset: TvMood) {
+    if (moodBusy) return;
+    setMoodBusy(true);
+    setMoodStatus(null);
+    try {
+      const response = shouldUseMockLibrary
+        ? { status: "ok", trackIds: Array.from(libraryTracks.keys()).slice(0, 12) }
+        : await postDeviceRequest<{ status: string; trackIds: string[] }>("/api/tv/mood-mix", { libraryId, preset });
+      const tracks = response.trackIds.flatMap((id) => libraryTracks.get(id)?.track ?? []);
+      if (response.status !== "ok" || !tracks.length) {
+        setMoodStatus(t(response.status === "indexNotReady" ? "devicesExtra.moodIndexRequired" : "devicesExtra.noMoodTracks"));
+        return;
+      }
+      const firstAlbum = libraryTracks.get(String(tracks[0].id))?.album;
+      if (firstAlbum) {
+        playTrack(0, { ...firstAlbum, id: `mood:${preset}`, title: t(`devicesExtra.mood.${preset}`), tracks });
+        setIsMoodPickerOpen(false);
+      }
+    } catch {
+      setMoodStatus(t("devicesExtra.moodFailed"));
+    } finally {
+      setMoodBusy(false);
+    }
+  }
+
+  async function sendToDesktop() {
+    if (!currentTrack || !selectedAlbum || !tvHandoffStatus || pendingDesktopHandoff) return;
+    const trackId = String(currentTrack.id);
+    const id = createDeviceKey();
+    const collectionId = String(selectedAlbum.id);
+    const playback: PlaybackTransfer = {
+      albumId: String(libraryTracks.get(trackId)?.album.id ?? selectedAlbum.id),
+      playing: isPlaying,
+      playlistId: collectionId.startsWith("playlist:") ? collectionId.slice("playlist:".length) : null,
+      queueTrackIds: selectedAlbum.tracks.map((track) => String(track.id)),
+      queueIndex: selectedTrackIndex,
+      time: audioRef.current?.currentTime ?? currentTimeRef.current,
+      trackId,
+    };
+    setPendingDesktopHandoff({ id, trackId });
+    setDeviceStatus(t("devicesExtra.handoffPending"));
+    try {
+      await postDeviceRequest("/api/tv/handoff/to-desktop", { handoffId: id, playback, televisionId });
+    } catch {
+      setPendingDesktopHandoff(null);
+      setDeviceStatus(t("devicesExtra.handoffFailed"));
+    }
   }
 
   function applyAlbumSortMode(sortMode: AlbumSortMode) {
@@ -710,6 +973,22 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
               <span>{t("tvDisplay.forward")}</span>
             </button>
           </div>
+          <div className="tv-device-actions" aria-label={t("devicesExtra.playbackActions")}>
+            <button
+              aria-label={t("devicesExtra.favorite")} aria-pressed={isFavorite} title={t("devicesExtra.favorite")}
+              className={focusZone === "actions" && focusedActionIndex === 0 ? "is-focused" : ""}
+              disabled={!currentTrack || favoriteBusy} type="button" onClick={() => void toggleFavorite()}
+            ><Heart aria-hidden="true" fill={isFavorite ? "currentColor" : "none"} size={22} /></button>
+            <button
+              className={focusZone === "actions" && focusedActionIndex === 1 ? "is-focused" : ""}
+              type="button" onClick={openMoodPicker}
+            ><Sparkles aria-hidden="true" size={20} />{t("devicesExtra.moodMix")}</button>
+            <button
+              className={focusZone === "actions" && focusedActionIndex === 2 ? "is-focused" : ""}
+              disabled={!currentTrack || !tvHandoffStatus || pendingDesktopHandoff !== null} type="button" onClick={() => void sendToDesktop()}
+            ><Monitor aria-hidden="true" size={20} />{t("devicesExtra.sendToPc")}</button>
+          </div>
+          {deviceStatus ? <p className="tv-player-status" role="status">{deviceStatus}</p> : null}
           {playbackError || libraryError || !audioUrl ? (
             <p className="tv-player-status is-error">{playbackError ?? libraryError ?? t("tvDisplay.noAudioSource")}</p>
           ) : null}
@@ -793,7 +1072,9 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
             </strong>
           </div>
         ) : null}
-        {sessionStatus ? <p className="tv-session-status">{sessionStatus}</p> : null}
+        {sessionStatus || tvHandoffStatus ? (
+          <p className="tv-session-status">{sessionStatus ?? `Fire TV · ${televisionId.slice(-4).toUpperCase()}`}</p>
+        ) : null}
       </section>
 
       {activeSurfaceTab === "albums" ? (
@@ -903,16 +1184,16 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
           <div className="tv-panel tv-queue-panel tv-track-browser is-zone-focused" aria-label={t("tvDisplay.tracks")}>
           <div className="tv-panel-heading">
             <h2>{t("tvDisplay.tracks")}</h2>
-            <small>{selectedAlbum ? selectedAlbum.title : t("data.unknownAlbum")}</small>
+            <small>{selectedCollection ? selectedCollection.title : t("data.unknownAlbum")}</small>
           </div>
           <ol>
-            {selectedAlbum?.tracks.slice(visibleTrackStartIndex, visibleTrackStartIndex + visibleTrackCount).map((track, index) => {
+            {selectedCollection?.tracks.slice(visibleTrackStartIndex, visibleTrackStartIndex + visibleTrackCount).map((track, index) => {
               const trackIndex = visibleTrackStartIndex + index;
               const isFocused = focusZone === "tracks" && trackIndex === focusedTrackIndex;
               const isCurrent = String(track.id) === String(currentTrack?.id);
               return (
-                <li className={`${isCurrent ? "is-current " : ""}${isFocused ? "is-focused" : ""}`} key={track.id}>
-                  <button type="button" onClick={() => void playTrack(trackIndex)}>
+                <li className={`${isCurrent ? "is-current " : ""}${isFocused ? "is-focused" : ""}`} key={`${track.id}-${trackIndex}`}>
+                  <button type="button" onClick={() => playTrack(trackIndex, selectedCollection)}>
                     <span className="tv-track-lyrics-indicator">
                       {trackHasLyrics(track) ? <FileText aria-hidden="true" size={22} /> : null}
                     </span>
@@ -926,6 +1207,25 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
             })}
           </ol>
           {focusedTrack ? <p className="tv-next-track">{t("tvDisplay.selectedTrack")}: {focusedTrack.title}</p> : null}
+          </div>
+        </section>
+      ) : null}
+
+      {isMoodPickerOpen ? (
+        <section className="tv-candidate-prompt" role="dialog" aria-modal="true" aria-label={t("devicesExtra.moodMix")}>
+          <div className="tv-panel tv-prompt-panel is-zone-focused">
+            <div className="tv-panel-heading"><h2>{t("devicesExtra.moodMix")}</h2></div>
+            <div className="tv-candidate-list tv-mood-presets">
+              {moodPresets.map((preset, index) => (
+                <button className={focusedMoodIndex === index ? "is-focused" : ""} disabled={moodBusy} key={preset} type="button" onClick={() => void playMoodMix(preset)}>
+                  <span>{t(`devicesExtra.mood.${preset}`)}</span>
+                </button>
+              ))}
+              <button className={focusedMoodIndex === moodPresets.length ? "is-focused" : ""} disabled={moodBusy} type="button" onClick={() => setIsMoodPickerOpen(false)}>
+                <span>{t("devicesExtra.close")}</span>
+              </button>
+            </div>
+            {moodBusy || moodStatus ? <p className="tv-player-status" role="status">{moodBusy ? t("devicesExtra.moodLoading") : moodStatus}</p> : null}
           </div>
         </section>
       ) : null}
@@ -963,6 +1263,46 @@ export function TvDisplayApp({ snapshot = mockTvSessionSnapshot }: TvDisplayAppP
       ) : null}
     </main>
   );
+}
+
+function restoreTvPosition(audio: HTMLAudioElement, positionSeconds: number, signal: AbortSignal) {
+  const limit = Number.isFinite(audio.duration) ? audio.duration : positionSeconds;
+  const target = Math.min(positionSeconds, limit);
+  const positioned = () => !audio.seeking && Math.abs(audio.currentTime - target) < 0.08;
+  if (positioned()) return Promise.resolve();
+
+  return new Promise<void>((resolve, reject) => {
+    const readyEvents = ["canplay", "progress", "seeked"];
+    let hasRequestedSeek = false;
+    function cleanUp() {
+      window.clearTimeout(timer);
+      for (const event of readyEvents) audio.removeEventListener(event, seekWhenReady);
+      signal.removeEventListener("abort", fail);
+    }
+    function fail() {
+      cleanUp();
+      reject(new Error("Could not seek to the transferred position"));
+    }
+    function seekWhenReady() {
+      if (audio.seeking) return;
+      if (positioned()) {
+        cleanUp();
+        resolve();
+        return;
+      }
+      if (hasRequestedSeek || !audio.seekable.length || target > audio.seekable.end(audio.seekable.length - 1)) return;
+      hasRequestedSeek = true;
+      audio.currentTime = target;
+      if (positioned()) {
+        cleanUp();
+        resolve();
+      }
+    }
+    const timer = window.setTimeout(fail, 5_000);
+    for (const event of readyEvents) audio.addEventListener(event, seekWhenReady);
+    signal.addEventListener("abort", fail, { once: true });
+    seekWhenReady();
+  });
 }
 
 async function fetchAnalysisFrames(
@@ -1032,11 +1372,9 @@ function parseTvDisplayMessage(rawData: unknown): TvDisplayMessage | null {
 }
 
 function parsePlainLyrics(lyrics: string): TvLyricsState["lines"] {
-  return lyrics
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((text, index) => ({ id: `line-${index}`, text }));
+  return lyricCues(lyrics)
+    .filter(line => line.text.trim() || line.startSeconds !== undefined)
+    .map((line, index) => ({ id: `line-${index}`, ...line, text: line.text.trim() }));
 }
 
 function visibleLyricsLines(lyrics: TvLyricsState | undefined, currentTimeSeconds: number) {
@@ -1209,17 +1547,20 @@ function makePlayerState(
   };
 }
 
-function makeQueueState(album: Album, currentTrack: Track): TvQueueState {
+function makeQueueState(album: Album, currentIndex: number, libraryTracks: Map<string, { album: Album; track: Track }>): TvQueueState {
   return {
-    currentTrackId: String(currentTrack.id),
-    items: album.tracks.map((track) => ({
-      trackId: String(track.id),
-      title: track.title,
-      artist: track.artist,
-      album: album.title,
-      artworkUrl: getArtworkSrc(album),
-      isCurrent: String(track.id) === String(currentTrack.id),
-    })),
+    currentTrackId: String(album.tracks[currentIndex]?.id ?? ""),
+    items: album.tracks.map((track, index) => {
+      const source = libraryTracks.get(String(track.id))?.album ?? album;
+      return {
+        trackId: String(track.id),
+        title: track.title,
+        artist: track.artist,
+        album: source.title,
+        artworkUrl: getArtworkSrc(source),
+        isCurrent: index === currentIndex,
+      };
+    }),
   };
 }
 

@@ -1,39 +1,31 @@
 import { writeFileSync } from "node:fs";
 
-const outputPath = process.argv[2] ?? "src-tauri/tauri-updater.generated.conf.json";
-const pubkey = process.env.TAURI_UPDATER_PUBKEY;
-const endpoint =
-  process.env.TAURI_UPDATER_ENDPOINT ||
-  (process.env.GITHUB_REPOSITORY
-    ? `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/latest/download/latest.json`
-    : "");
+const [outputPath, platform] = process.argv.slice(2);
+if (!outputPath || !["macos", "windows", "linux"].includes(platform)) {
+  throw new Error("Usage: node scripts/write-tauri-updater-config.mjs <output-path> <macos|windows|linux>");
+}
+
+const repository = process.env.GITHUB_REPOSITORY;
+const pubkey = process.env.TAURI_UPDATER_PUBKEY?.trim();
+const isWindows = platform === "windows";
+const customEndpoint = isWindows && process.env.TAURI_UPDATER_ENDPOINT?.trim();
+const endpoint = customEndpoint || (repository &&
+  `https://github.com/${repository}/releases/latest/download/latest-${platform}.json`);
 
 if (!pubkey) {
   throw new Error("TAURI_UPDATER_PUBKEY is required to build updater-enabled installers.");
 }
 
 if (!endpoint) {
-  throw new Error("TAURI_UPDATER_ENDPOINT or GITHUB_REPOSITORY is required to build updater-enabled installers.");
+  throw new Error(`GITHUB_REPOSITORY is required for the default ${platform} updater endpoint.`);
 }
 
-writeFileSync(
-  outputPath,
-  `${JSON.stringify(
-    {
-      bundle: {
-        createUpdaterArtifacts: true,
-      },
-      plugins: {
-        updater: {
-          endpoints: [endpoint],
-          pubkey,
-          windows: {
-            installMode: "passive",
-          },
-        },
-      },
-    },
-    null,
-    2,
-  )}\n`,
-);
+const bundle = { createUpdaterArtifacts: isWindows };
+if (platform === "linux") {
+  bundle.linux = { rpm: { compression: { type: "zstd", level: 3 } } };
+}
+
+const updater = { endpoints: [endpoint], pubkey };
+if (isWindows) updater.windows = { installMode: "passive" };
+
+writeFileSync(outputPath, `${JSON.stringify({ bundle, plugins: { updater } }, null, 2)}\n`);

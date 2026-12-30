@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getAppPreferences, updateAppPreferences } from "./appPreferences";
 import {
   getLocalDevAccessInfo,
@@ -6,7 +6,7 @@ import {
   renderRemoteAccessQrCode,
   setLocalDevAccess,
   setPublicDevTunnel,
-  type RemoteAccessMode,
+  type RemoteAccessSelection,
 } from "./remoteAccess";
 
 export function useRemoteAccess() {
@@ -17,15 +17,20 @@ export function useRemoteAccess() {
   const [publicDevUrl, setPublicDevUrl] = useState<string | null>(null);
   const [publicDevQrDataUrl, setPublicDevQrDataUrl] = useState<string | null>(null);
   const [publicDevError, setPublicDevError] = useState<string | null>(null);
+  const [isGuestOnly, setIsGuestOnly] = useState(false);
+  const [isChangingMode, setIsChangingMode] = useState(true);
+  const initialized = useRef(false);
   const [isLocalDevEnabled, setIsLocalDevEnabled] = useState(false);
   const [localDevUrl, setLocalDevUrl] = useState<string | null>(null);
   const [localDevQrDataUrl, setLocalDevQrDataUrl] = useState<string | null>(null);
   const [localDevError, setLocalDevError] = useState<string | null>(null);
 
-  const remoteAccessMode: RemoteAccessMode = isPublicDevEnabled || isPublicDevStarting ? "open" : isLocalDevEnabled ? "lan" : "off";
+  const remoteAccessMode: RemoteAccessSelection = isPublicDevEnabled || isPublicDevStarting ? "open" : isGuestOnly ? "guest" : isLocalDevEnabled ? "lan" : "off";
 
   useEffect(() => {
-    void initializeRemoteAccessMode();
+    if (initialized.current) return;
+    initialized.current = true;
+    void initializeRemoteAccessMode().finally(() => setIsChangingMode(false));
   }, []);
 
   useEffect(() => {
@@ -122,28 +127,36 @@ export function useRemoteAccess() {
     }
   }
 
-  async function setLocalDevAccessEnabled(enabled: boolean) {
+  async function setLocalDevAccessEnabled(enabled: boolean, guestOnly = false) {
     setLocalDevError(null);
-    setIsLocalDevEnabled(enabled);
 
     try {
-      const accessInfo = await setLocalDevAccess(enabled);
+      const accessInfo = await setLocalDevAccess(enabled, guestOnly);
+      setIsGuestOnly(Boolean(accessInfo.guestOnly));
       setIsLocalDevApiAvailable(true);
       setIsLocalDevEnabled(accessInfo.enabled);
       setLocalDevUrl(accessInfo.url);
       return accessInfo.enabled === enabled;
     } catch (error) {
-      setIsLocalDevEnabled(false);
-      setLocalDevUrl(null);
       setLocalDevError(String(error instanceof Error ? error.message : error));
       return false;
     }
   }
 
-  async function setRemoteAccessMode(nextMode: RemoteAccessMode) {
+  async function setRemoteAccessMode(nextMode: RemoteAccessSelection) {
+    if (isChangingMode || (nextMode === remoteAccessMode && !localDevError && !publicDevError)) return;
+    setIsChangingMode(true);
+    try {
+      await changeMode(nextMode);
+    } finally {
+      setIsChangingMode(false);
+    }
+  }
+
+  async function changeMode(nextMode: RemoteAccessSelection) {
     if (nextMode !== "off") {
       try {
-        await updateAppPreferences({ remoteAccessMode: nextMode });
+        await updateAppPreferences({ remoteAccessMode: nextMode === "guest" ? "off" : nextMode });
       } catch (error) {
         setRemoteAccessPreferenceError(nextMode, error);
         return;
@@ -171,9 +184,9 @@ export function useRemoteAccess() {
     }
   }
 
-  function setRemoteAccessPreferenceError(mode: RemoteAccessMode, error: unknown) {
+  function setRemoteAccessPreferenceError(mode: RemoteAccessSelection, error: unknown) {
     const message = String(error instanceof Error ? error.message : error);
-    if (mode === "lan") {
+    if (mode === "lan" || mode === "guest") {
       setLocalDevError(message);
     } else {
       setPublicDevError(message);
@@ -181,7 +194,7 @@ export function useRemoteAccess() {
   }
 
   async function applyRemoteAccessMode(
-    nextMode: RemoteAccessMode,
+    nextMode: RemoteAccessSelection,
     capabilities: { canUseLocal: boolean; canUsePublic: boolean },
   ) {
     if (nextMode === "off") {
@@ -205,7 +218,7 @@ export function useRemoteAccess() {
       return localDisabled && publicDisabled;
     }
 
-    if (nextMode === "lan") {
+    if (nextMode === "lan" || nextMode === "guest") {
       if (!capabilities.canUseLocal) return false;
       if (capabilities.canUsePublic) {
         const publicDisabled = await setPublicDevTunnelEnabled(false);
@@ -213,7 +226,7 @@ export function useRemoteAccess() {
       } else {
         setPublicDevError(null);
       }
-      return setLocalDevAccessEnabled(true);
+      return setLocalDevAccessEnabled(nextMode === "lan", nextMode === "guest");
     }
 
     if (!capabilities.canUsePublic) return false;
@@ -229,6 +242,7 @@ export function useRemoteAccess() {
   }
 
   return {
+    isChangingMode,
     isLocalDevApiAvailable,
     isLocalDevEnabled,
     isPublicDevApiAvailable,
