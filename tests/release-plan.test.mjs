@@ -35,10 +35,23 @@ test("other commits, forks, untrusted branches and expired artifacts build nativ
     api({ head_branch: "feature" }), api({ event: "pull_request" }), api({}, true)]) {
     const plan = planBuild(env, lookup);
     assert.ok(plan.every(p => !p.archive));
-    assert.deepEqual(plan.map(p => p.runner), ["macos-latest", "windows-latest", "ubuntu-24.04"]);
+    assert.deepEqual(plan.map(p => p.runner), ["macos-15", "windows-latest", "ubuntu-24.04"]);
   }
 });
 test("manual builds always validate all platforms and test tags build only macOS", () => {
   assert.equal(planBuild({ ...env, GITHUB_EVENT_NAME: "workflow_dispatch" }).length, 3);
   assert.deepEqual(planBuild({ ...env, GITHUB_REF_NAME: "test.check" }).map(p => p.name), ["macos"]);
+});
+
+test("a Mac retry keeps verified builds from other operating systems on the same commit", () => {
+  const dispatch = { ...env, GITHUB_EVENT_NAME: "workflow_dispatch", MAC_RUNNER: "macos-15-intel", MAC_ONLY: "true" };
+  assert.deepEqual(planBuild(dispatch).map(p => p.runner), ["macos-15-intel"]);
+  assert.equal(planBuild({ ...dispatch, MAC_RUNNER: "self-hosted" })[0].runner, "macos-15");
+  const plan = planBuild(env, path => {
+    if (path.startsWith("workflows/")) return { workflow_runs: [{ ...run, id: 13 }, run] };
+    if (path === "runs/13/jobs") return { jobs: [{ name: "Build macos", conclusion: "success" }] };
+    if (path === "runs/13/artifacts") return { artifacts: [{ name: "musical-macos", id: 42, digest }] };
+    return api()(path);
+  });
+  assert.deepEqual(plan.map(p => p.archive), [42, 2, undefined]);
 });

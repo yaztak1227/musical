@@ -48,20 +48,25 @@ test("release workflow builds each platform's distribution bundles without dupli
   assert.equal(config.build.beforeBuildCommand, "npm run build");
   assert.doesNotMatch(workflow, /run:\s+(?:npm run build|cargo check)\s*$/m);
   assert.doesNotMatch(workflow, /\bnpm run tauri\b/);
-  assert.match(workflow, /run: cargo test --locked\s*$/m);
+  assert.match(workflow, /matrix\.platform\.runner != 'macos-15-intel'\s+working-directory: src-tauri\s+run: cargo test --locked\s*$/m);
+  assert.match(workflow, /matrix\.platform\.runner == 'macos-15-intel'\s+working-directory: src-tauri\s+run: cargo test --locked --target aarch64-apple-darwin --no-run\s*$/m);
   assert.match(workflow, /save-if: \$\{\{ github\.ref_type == 'branch' && github\.ref_name == github\.event\.repository\.default_branch \}\}/);
 
-  assert.match(workflow, /matrix\.platform\.name == 'macos'\s+run: npx --no-install tauri build --bundles app --config src-tauri\/tauri-updater\.generated\.conf\.json\s*$/m);
-  assert.match(workflow, /codesign --force --deep --sign -/);
-  assert.match(workflow, /codesign --verify --deep --strict/);
+  assert.match(workflow, /matrix\.platform\.name == 'macos'\s+run: \|\s+rustup target add aarch64-apple-darwin\s+npx --no-install tauri build --target aarch64-apple-darwin --bundles app --config src-tauri\/tauri-updater\.generated\.conf\.json\s*$/m);
+  assert.match(workflow, /lipo "src-tauri\/target\/aarch64-apple-darwin\/release\/bundle\/macos\/Musical\.app\/Contents\/MacOS\/musical" -verify_arch arm64\s+codesign --force --deep --sign - "src-tauri\/target\/aarch64-apple-darwin\/release\/bundle\/macos\/Musical\.app"/);
+  assert.match(workflow, /codesign --verify --deep --strict --verbose=4 "src-tauri\/target\/aarch64-apple-darwin\/release\/bundle\/macos\/Musical\.app"/);
+  assert.match(workflow, /--root=src-tauri\/target\/aarch64-apple-darwin\/release\/bundle\/macos\/Musical\.app/);
+  assert.match(workflow, /tar -C src-tauri\/target\/aarch64-apple-darwin\/release\/bundle\/macos -czf/);
   assert.match(workflow, /TAURI_SIGNING_PRIVATE_KEY: \$\{\{ secrets\.TAURI_SIGNING_PRIVATE_KEY \}\}/);
   assert.match(workflow, /npx --no-install tauri build --bundles msi,nsis --config src-tauri\/tauri-updater\.generated\.conf\.json/);
 
   assert.match(workflow, /matrix\.platform\.name == 'linux'\s+run: npx --no-install tauri build --config src-tauri\/tauri-updater\.generated\.conf\.json\s*$/m);
   assert.match(workflow, /node scripts\/write-tauri-updater-config\.mjs src-tauri\/tauri-updater\.generated\.conf\.json \$\{\{ matrix\.platform\.name \}\}/);
-  const rustTest = workflow.indexOf("run: cargo test --locked");
-  assert.ok(rustTest > workflow.lastIndexOf("npx --no-install tauri build"));
-  assert.ok(rustTest < workflow.indexOf("name: Smoke release app MCP bridge"));
+  for (const step of ["Test Rust", "Compile Rust tests for Apple Silicon"]) {
+    const rustTest = workflow.indexOf(`name: ${step}`);
+    assert.ok(rustTest > workflow.lastIndexOf("npx --no-install tauri build"));
+    assert.ok(rustTest < workflow.indexOf("name: Smoke release app MCP bridge"));
+  }
 });
 
 const updaterEnv = {
