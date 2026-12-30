@@ -59,6 +59,9 @@ test("release workflow builds each platform's distribution bundles without dupli
 
   assert.match(workflow, /matrix\.platform\.name == 'linux'\s+run: npx --no-install tauri build --config src-tauri\/tauri-updater\.generated\.conf\.json\s*$/m);
   assert.match(workflow, /node scripts\/write-tauri-updater-config\.mjs src-tauri\/tauri-updater\.generated\.conf\.json \$\{\{ matrix\.platform\.name \}\}/);
+  const rustTest = workflow.indexOf("run: cargo test --locked");
+  assert.ok(rustTest > workflow.lastIndexOf("npx --no-install tauri build"));
+  assert.ok(rustTest < workflow.indexOf("name: Smoke release app MCP bridge"));
 });
 
 const updaterEnv = {

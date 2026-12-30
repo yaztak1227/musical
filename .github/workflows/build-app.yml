@@ -84,11 +84,6 @@ jobs:
         if: matrix.platform.archive == null
         run: npm run test:release-packaging
 
-      - name: Test Rust
-        if: matrix.platform.archive == null
-        working-directory: src-tauri
-        run: cargo test --locked
-
       - name: Configure platform updates
         if: matrix.platform.archive == null
         env:
@@ -114,6 +109,12 @@ jobs:
             throw "TAURI_SIGNING_PRIVATE_KEY is required for Windows installers."
           }
           npx --no-install tauri build --bundles msi,nsis --config src-tauri/tauri-updater.generated.conf.json
+
+      # The Rust browser inspector test uses dist/index.html from the Tauri build hook.
+      - name: Test Rust
+        if: matrix.platform.archive == null
+        working-directory: src-tauri
+        run: cargo test --locked
 
       - name: Smoke release app MCP bridge
         if: matrix.platform.archive == null && matrix.platform.name == 'windows'
